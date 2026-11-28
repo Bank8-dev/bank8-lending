@@ -1,0 +1,93 @@
+// SPDX-FileCopyrightText: Copyright Logically Magic Inc. <hello@logicallymagic.com>
+// SPDX-FileCopyrightText: Copyright Hamid Jahanzad <Hamid@Jahanzad.com>
+// SPDX-FileCopyrightText: Copyright Contributors to the Bank8:Lending
+// SPDX-License-Identifier: Apache-2.0
+
+//! Lending configuration.
+//!
+//! URLs only - no tokens. Every money movement is a call to the ledger's
+//! PUBLIC posting API, and events leave through the local outbox → shell
+//! relay (lending DESIGN.md §5). The only outbound identities are the
+//! service's own and the cycle worker's certificate-presenting clients
+//! (CERTFREE-4V - single identity plane, principles §4.1): a failed
+//! certificate mint fails the call closed; there is no static-token
+//! fallback.
+
+use std::env;
+
+use sentin8::auth::client::{Client as AuthClient, ClientOptions};
+
+/// Lending configuration.
+#[derive(Clone)]
+pub struct LendingConfig {
+    pub port: u16,
+    pub database_url: String,
+    pub sentin8_auth_issuer: String,
+    pub sentin8_auth_jwks_url: String,
+    /// Ledger service base URL - the only place balances move.
+    pub sentin8_ledger_url: String,
+    /// Flow base URL - origination/disbursement/restructure workflows.
+    pub sentin8_flow_url: String,
+    /// Bus stream families the cycle worker consumes.
+    pub consume_families: Vec<String>,
+    /// Default currency scale for schedule rounding (2 for most currencies).
+    pub currency_scale: u32,
+    /// Default denomination when a request omits one.
+    pub default_denomination: String,
+    /// Certificate-presenting transport to the ledger's posting API
+    /// (CERTFREE-4V: the TLS handshake IS the identity - no token is ever
+    /// carried, cached, or forwarded). `None` means the client could not be
+    /// built at boot, so the money path fails closed with a 503 rather than
+    /// degrading to a less-authenticated channel.
+    pub ledger_http: Option<reqwest::Client>,
+    /// Shared Auth client - constructed once so discovery and JWKS caches
+    /// are reused across every request.
+    pub sentin8_auth_client: AuthClient,
+}
+
+impl LendingConfig {
+    pub fn from_env() -> Self {
+        let cfg = sentin8::config::Sentin8Config::from_env();
+        Self {
+            port: env::var("BANK8_LENDING_PORT")
+                .expect("BANK8_LENDING_PORT must be set by captain")
+                .parse()
+                .expect("BANK8_LENDING_PORT must be a valid u16"),
+            database_url: env::var("BANK8_LENDING_DATABASE_URL").unwrap_or_else(|_| {
+                env::var("DATABASE_URL").unwrap_or_else(|_| {
+                    sentin8::config::Sentin8Config::default_database_url().to_string()
+                })
+            }),
+            sentin8_auth_issuer: env::var("SENTIN8_AUTH_ISSUER")
+                .unwrap_or_else(|_| cfg.sentin8_auth_issuer()),
+            sentin8_auth_jwks_url: env::var("SENTIN8_AUTH_JWKS_URL")
+                .unwrap_or_else(|_| cfg.sentin8_auth_jwks_url()),
+            sentin8_ledger_url: env::var("SENTIN8_LEDGER_URL")
+                .unwrap_or_else(|_| "https://bank8-ledger".into()),
+            sentin8_flow_url: env::var("SENTIN8_FLOW_URL")
+                .unwrap_or_else(|_| "https://sentin8-flow".into()),
+            consume_families: env::var("BANK8_LENDING_CONSUME_FAMILIES")
+                .map(|s| {
+                    s.split(',')
+                        .map(|f| f.trim().to_string())
+                        .filter(|f| !f.is_empty())
+                        .collect()
+                })
+                .unwrap_or_else(|_| vec!["lending".into()]),
+            currency_scale: env::var("BANK8_LENDING_CURRENCY_SCALE")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(2),
+            default_denomination: env::var("BANK8_LENDING_DEFAULT_DENOMINATION")
+                .unwrap_or_else(|_| "CAD".into()),
+            // Populated by server::build_state once the workload
+            // certificate is ensured.
+            ledger_http: None,
+            sentin8_auth_client: AuthClient::new(ClientOptions {
+                base_url: env::var("SENTIN8_AUTH_ISSUER")
+                    .unwrap_or_else(|_| cfg.sentin8_auth_issuer()),
+                ..Default::default()
+            }),
+        }
+    }
+}

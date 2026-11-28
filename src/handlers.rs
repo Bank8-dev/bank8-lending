@@ -1,0 +1,2601 @@
+// SPDX-FileCopyrightText: Copyright Logically Magic Inc. <hello@logicallymagic.com>
+// SPDX-FileCopyrightText: Copyright Hamid Jahanzad <Hamid@Jahanzad.com>
+// SPDX-FileCopyrightText: Copyright Contributors to the Bank8:Lending
+// SPDX-License-Identifier: Apache-2.0
+
+//! Lending HTTP handlers - products, templates, origination, loans,
+//! disbursement, repayment, lifecycle, collections and security. See
+//! lending DESIGN.md §4.
+//!
+//! Every handler: verify (steps 1-4) → Shield gate (step 5, the ONLY
+//! gate) → same-transaction tenant context → explicit `WHERE env_id`
+//! (defense-in-depth) → commit.
+//!
+//! Money moves ONLY by calling the ledger's public posting API. This
+//! module never writes a balance.
+
+use std::sync::Arc;
+
+use axum::{
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+    Json,
+};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use sqlx::Row;
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use crate::auth;
+use crate::config::LendingConfig;
+use crate::domain::{
+    self, AmortizationMethod, DayCount, InterestMethod, Outstanding, ScheduleInput,
+};
+use crate::policy::Engine;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub config: Arc<LendingConfig>,
+    pub pool: sqlx::PgPool,
+    /// Shield policy engine - step 5 is the ONLY gate.
+    pub policy: Arc<Engine>,
+    /// Shared Sentin8:Policy admin surface (§3.6).
+    pub admin: sentin8::shield::admin::SharedAdminState,
+    /// MemBus handle (principles §4.7 - membus → bus → API).
+    pub membus: sentin8::membus::ServiceBus,
+}
+
+/// Set the transaction-local RLS tenant context on a connection. MUST be
+/// awaited on the same connection every subsequent tenant query runs on
+/// (architecture-principles §4.3d).
+pub(crate) async fn set_tenant_context(conn: &mut sqlx::PgConnection, env_id: Uuid) {
+    let _ = sqlx::query("SELECT sentin8_set_tenant_context($1, NULL, NULL, NULL, false, false, false, NULL, 'lending')")
+        .bind(env_id)
+        .execute(conn)
+        .await;
+}
+
+/// Emit a lending event through both tiers (DESIGN.md §5 - membus → bus).
+pub(crate) async fn emit_event(
+    state: &AppState,
+    env_id: Uuid,
+    event_type: &str,
+    payload: serde_json::Value,
+) {
+    state
+        .membus
+        .publish_pubsub("lending", event_type, payload.clone())
+        .await;
+    if let Err(e) = sentin8::bus::outbox::insert_outbox_row_pool(
+        &state.pool,
+        env_id,
+        "lending",
+        event_type,
+        &payload,
+    )
+    .await
+    {
+        tracing::warn!(error = %e, event_type = %event_type, "bank8:lending: failed to emit outbox event");
+    }
+}
+
+// ── Health ────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct HealthResponse {
+    pub status: String,
+    pub service: String,
+}
+
+#[utoipa::path(get, path = "/v1/health", responses((status = 200, body = HealthResponse)))]
+pub async fn health() -> Json<HealthResponse> {
+    Json(HealthResponse {
+        status: "ok".into(),
+        service: "bank8:lending".into(),
+    })
+}
+
+// ── DTOs ──────────────────────────────────────────────────────────────────
+
+/// A lending product.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct LoanProductResponse {
+    pub id: Uuid,
+    pub name: String,
+    pub ledger_product_id: Option<Uuid>,
+    pub status: String,
+    pub description: Option<String>,
+}
+
+/// Create a lending product.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CreateLoanProductRequest {
+    pub name: String,
+    pub ledger_product_id: Option<Uuid>,
+    pub description: Option<String>,
+}
+
+/// A product version (the loan's pinned terms).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct LoanProductVersionResponse {
+    pub id: Uuid,
+    pub loan_product_id: Uuid,
+    pub version: i32,
+    pub amortization_method: String,
+    pub interest_method: String,
+    pub day_count: String,
+    pub annual_rate: Decimal,
+    pub min_term_months: i32,
+    pub max_term_months: i32,
+    pub allocation_order: String,
+    pub grace_days: i32,
+}
+
+/// Create a product version.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CreateLoanProductVersionRequest {
+    pub amortization_method: String,
+    #[serde(default)]
+    pub interest_method: Option<String>,
+    #[serde(default)]
+    pub day_count: Option<String>,
+    pub annual_rate: Decimal,
+    #[serde(default)]
+    pub min_term_months: Option<i32>,
+    #[serde(default)]
+    pub max_term_months: Option<i32>,
+    #[serde(default)]
+    pub min_principal: Option<Decimal>,
+    #[serde(default)]
+    pub max_principal: Option<Decimal>,
+    #[serde(default)]
+    pub allocation_order: Option<String>,
+    #[serde(default)]
+    pub grace_days: Option<i32>,
+    #[serde(default)]
+    pub schedule_template_version_id: Option<Uuid>,
+}
+
+// ── Products ──────────────────────────────────────────────────────────────
+
+const PRODUCT_COLUMNS: &str =
+    "id, name, ledger_product_id, status, description";
+
+fn row_to_product(row: &sqlx::postgres::PgRow) -> LoanProductResponse {
+    LoanProductResponse {
+        id: row.get("id"),
+        name: row.get("name"),
+        ledger_product_id: row.get("ledger_product_id"),
+        status: row.get("status"),
+        description: row.get("description"),
+    }
+}
+
+/// `GET /v1/loan-products` - list lending products.
+#[utoipa::path(
+    get,
+    path = "/v1/loan-products",
+    responses(
+        (status = 200, body = [LoanProductResponse]),
+        (status = 403, description = "Missing bank8:lending:products:read scope"),
+    ),
+    security(("bank8:lending:products:read" = [])),
+    tag = "lending",
+)]
+pub async fn list_loan_products(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<LoanProductResponse>>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:lending:products:read"),
+    )
+    .await?;
+    let mut conn = state.pool.begin().await.map_err(crate::errors::err_db)?;
+    set_tenant_context(&mut conn, a.env_id()).await;
+    let rows = sqlx::query(&format!(
+        "SELECT {PRODUCT_COLUMNS} FROM loan_products WHERE env_id = $1 ORDER BY name"
+    ))
+    .bind(a.env_id())
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(crate::errors::err_db)?;
+    Ok(Json(rows.iter().map(row_to_product).collect()))
+}
+
+/// `POST /v1/loan-products` - create a lending product.
+#[utoipa::path(
+    post,
+    path = "/v1/loan-products",
+    request_body = CreateLoanProductRequest,
+    responses(
+        (status = 200, body = LoanProductResponse),
+        (status = 409, description = "A product with this name already exists"),
+    ),
+    security(("bank8:lending:products:write" = [])),
+    tag = "lending",
+)]
+pub async fn create_loan_product(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateLoanProductRequest>,
+) -> Result<Json<LoanProductResponse>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:lending:products:write"),
+    )
+    .await?;
+    let mut tx = state.pool.begin().await.map_err(crate::errors::err_db)?;
+    set_tenant_context(&mut tx, a.env_id()).await;
+    let row = sqlx::query(&format!(
+        r#"INSERT INTO loan_products (env_id, name, ledger_product_id, description)
+           VALUES ($1, $2, $3, $4)
+           ON CONFLICT (env_id, name) DO NOTHING
+           RETURNING {PRODUCT_COLUMNS}"#
+    ))
+    .bind(a.env_id())
+    .bind(req.name.trim())
+    .bind(req.ledger_product_id)
+    .bind(req.description.as_deref())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(crate::errors::err_db)?;
+    let Some(row) = row else {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("loan product {} already exists", req.name),
+        ));
+    };
+    tx.commit().await.map_err(crate::errors::err_db)?;
+    emit_event(
+        &state,
+        a.env_id(),
+        "bank8:lending:product:upserted",
+        serde_json::json!({ "loan_product_id": row.get::<Uuid, _>("id") }),
+    )
+    .await;
+    Ok(Json(row_to_product(&row)))
+}
+
+/// `POST /v1/loan-products/{id}/versions` - pin new terms as a version.
+///
+/// Validates the amortization/interest/day-count vocabulary here so an
+/// unparseable product can never reach a loan or a schedule.
+#[utoipa::path(
+    post,
+    path = "/v1/loan-products/{id}/versions",
+    params(("id" = Uuid, Path, description = "Loan product id")),
+    request_body = CreateLoanProductVersionRequest,
+    responses(
+        (status = 200, body = LoanProductVersionResponse),
+        (status = 404, description = "Product not found"),
+        (status = 422, description = "Unknown method, convention or allocation bucket"),
+    ),
+    security(("bank8:lending:products:write" = [])),
+    tag = "lending",
+)]
+pub async fn create_loan_product_version(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(product_id): Path<Uuid>,
+    Json(req): Json<CreateLoanProductVersionRequest>,
+) -> Result<Json<LoanProductVersionResponse>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:lending:products:write"),
+    )
+    .await?;
+
+    // Vocabulary validation up front - a bad method must never persist.
+    let method = AmortizationMethod::from_str(req.amortization_method.trim())
+        .ok_or((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "amortization_method must be equal_installment|equal_principal, got {}",
+                req.amortization_method
+            ),
+        ))?;
+    let interest_method =
+        InterestMethod::from_str(req.interest_method.as_deref().unwrap_or("declining_balance"))
+            .ok_or((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "interest_method must be declining_balance|flat".to_string(),
+            ))?;
+    let day_count =
+        DayCount::from_str(req.day_count.as_deref().unwrap_or("actual_365")).ok_or((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "day_count must be 30_360|actual_365".to_string(),
+        ))?;
+    let allocation_order = req
+        .allocation_order
+        .clone()
+        .unwrap_or_else(|| "penalty,fee,interest,principal".to_string());
+    let buckets = domain::parse_allocation_order(&allocation_order);
+    let valid = ["penalty", "fee", "interest", "principal"];
+    if buckets.is_empty() || buckets.iter().any(|b| !valid.contains(&b.as_str())) {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("allocation_order must be a subset of {valid:?}, got {allocation_order}"),
+        ));
+    }
+    if req.annual_rate < Decimal::ZERO {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "annual_rate must be >= 0".into(),
+        ));
+    }
+
+    let min_term = req.min_term_months.unwrap_or(1);
+    let max_term = req.max_term_months.unwrap_or(360);
+    if min_term <= 0 || max_term < min_term {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("term bounds invalid: min {min_term}, max {max_term}"),
+        ));
+    }
+
+    let mut tx = state.pool.begin().await.map_err(crate::errors::err_db)?;
+    set_tenant_context(&mut tx, a.env_id()).await;
+
+    let exists: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM loan_products WHERE id = $1 AND env_id = $2")
+            .bind(product_id)
+            .bind(a.env_id())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(crate::errors::err_db)?;
+    if exists.is_none() {
+        return Err((StatusCode::NOT_FOUND, "loan product not found".into()));
+    }
+
+    let next_version: i32 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(version), 0) + 1 FROM loan_product_versions
+          WHERE loan_product_id = $1",
+    )
+    .bind(product_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(crate::errors::err_db)?;
+
+    let row = sqlx::query(
+        r#"INSERT INTO loan_product_versions
+             (env_id, loan_product_id, version, schedule_template_version_id,
+              amortization_method, interest_method, day_count, annual_rate,
+              min_term_months, max_term_months, min_principal, max_principal,
+              allocation_order, grace_days)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+           RETURNING id, loan_product_id, version, amortization_method,
+                     interest_method, day_count, annual_rate, min_term_months,
+                     max_term_months, allocation_order, grace_days"#,
+    )
+    .bind(a.env_id())
+    .bind(product_id)
+    .bind(next_version)
+    .bind(req.schedule_template_version_id)
+    .bind(method.as_str())
+    .bind(match interest_method {
+        InterestMethod::DecliningBalance => "declining_balance",
+        InterestMethod::Flat => "flat",
+    })
+    .bind(match day_count {
+        DayCount::ThirtyThreeSixty => "30_360",
+        DayCount::ActualThreeSixtyFive => "actual_365",
+    })
+    .bind(req.annual_rate)
+    .bind(min_term)
+    .bind(max_term)
+    .bind(req.min_principal.unwrap_or(Decimal::ZERO))
+    .bind(req.max_principal)
+    .bind(&allocation_order)
+    .bind(req.grace_days.unwrap_or(0))
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(crate::errors::err_db)?;
+    tx.commit().await.map_err(crate::errors::err_db)?;
+
+    emit_event(
+        &state,
+        a.env_id(),
+        "bank8:lending:product:upserted",
+        serde_json::json!({
+            "loan_product_id": product_id,
+            "version": next_version,
+        }),
+    )
+    .await;
+
+    Ok(Json(LoanProductVersionResponse {
+        id: row.get("id"),
+        loan_product_id: row.get("loan_product_id"),
+        version: row.get("version"),
+        amortization_method: row.get("amortization_method"),
+        interest_method: row.get("interest_method"),
+        day_count: row.get("day_count"),
+        annual_rate: row.get("annual_rate"),
+        min_term_months: row.get("min_term_months"),
+        max_term_months: row.get("max_term_months"),
+        allocation_order: row.get("allocation_order"),
+        grace_days: row.get("grace_days"),
+    }))
+}
+
+// ── Schedule preview ──────────────────────────────────────────────────────
+
+/// Schedule preview request - writes nothing, journals nothing.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SchedulePreviewRequest {
+    pub product_version_id: Uuid,
+    pub principal: Decimal,
+    pub term_months: i32,
+    #[serde(default)]
+    pub denomination: Option<String>,
+    pub start_date: chrono::NaiveDate,
+    #[serde(default)]
+    pub fee_per_period: Option<Decimal>,
+}
+
+/// One previewed installment.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SchedulePreviewPeriod {
+    pub period_no: i32,
+    pub due_date: chrono::NaiveDate,
+    pub principal_due: Decimal,
+    pub interest_due: Decimal,
+    pub fee_due: Decimal,
+}
+
+/// A schedule preview.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SchedulePreviewResponse {
+    pub principal_total: Decimal,
+    pub interest_total: Decimal,
+    pub fee_total: Decimal,
+    pub closes_to_zero: bool,
+    pub periods: Vec<SchedulePreviewPeriod>,
+}
+
+/// `POST /v1/loans/schedule/preview` - amortize without writing anything.
+///
+/// This is the product-decision surface (BUSINESS.md §3.1): the bank sees
+/// the exact payment plan before a single account is opened, and a plan
+/// that does not close is refused rather than returned.
+#[utoipa::path(
+    post,
+    path = "/v1/loans/schedule/preview",
+    request_body = SchedulePreviewRequest,
+    responses(
+        (status = 200, body = SchedulePreviewResponse),
+        (status = 404, description = "Product version not found"),
+        (status = 422, description = "Input out of the product's bounds, or the schedule does not close"),
+    ),
+    security(("bank8:lending:schedules:write" = [])),
+    tag = "lending",
+)]
+pub async fn preview_schedule(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SchedulePreviewRequest>,
+) -> Result<Json<SchedulePreviewResponse>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:lending:schedules:write"),
+    )
+    .await?;
+
+    let mut conn = state.pool.begin().await.map_err(crate::errors::err_db)?;
+    set_tenant_context(&mut conn, a.env_id()).await;
+
+    let row = sqlx::query(
+        r#"SELECT amortization_method, interest_method, day_count, annual_rate,
+                  min_term_months, max_term_months, min_principal, max_principal
+             FROM loan_product_versions WHERE id = $1 AND env_id = $2"#,
+    )
+    .bind(req.product_version_id)
+    .bind(a.env_id())
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(crate::errors::err_db)?
+    .ok_or((StatusCode::NOT_FOUND, "loan product version not found".into()))?;
+
+    // Enforce the product's own bounds - a preview must never succeed for a
+    // loan the product would refuse.
+    let min_term: i32 = row.get("min_term_months");
+    let max_term: i32 = row.get("max_term_months");
+    if req.term_months < min_term || req.term_months > max_term {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("term_months {} outside product bounds {min_term}..={max_term}", req.term_months),
+        ));
+    }
+    let min_principal: Decimal = row.get("min_principal");
+    let max_principal: Option<Decimal> = row.get("max_principal");
+    if req.principal < min_principal {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("principal {} below product minimum {min_principal}", req.principal),
+        ));
+    }
+    if let Some(max) = max_principal {
+        if req.principal > max {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("principal {} above product maximum {max}", req.principal),
+            ));
+        }
+    }
+
+    let method = AmortizationMethod::from_str(row.get::<String, _>("amortization_method").as_str())
+        .ok_or((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "stored amortization_method is not recognised".to_string(),
+        ))?;
+    let interest_method =
+        InterestMethod::from_str(row.get::<String, _>("interest_method").as_str()).ok_or((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "stored interest_method is not recognised".to_string(),
+        ))?;
+    let day_count =
+        DayCount::from_str(row.get::<String, _>("day_count").as_str()).ok_or((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "stored day_count is not recognised".to_string(),
+        ))?;
+
+    let input = ScheduleInput {
+        principal: req.principal,
+        term_months: req.term_months,
+        annual_rate: row.get("annual_rate"),
+        method,
+        interest_method,
+        day_count,
+        start_date: req.start_date,
+        scale: state.config.currency_scale,
+        fee_per_period: req.fee_per_period.unwrap_or(Decimal::ZERO),
+    };
+    let generated = domain::generate_schedule(&input).map_err(|e| {
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("schedule rejected: {e}"),
+        )
+    })?;
+
+    let _ = req.denomination;
+    Ok(Json(SchedulePreviewResponse {
+        principal_total: generated.principal_total,
+        interest_total: generated.interest_total,
+        fee_total: generated.fee_total,
+        closes_to_zero: generated.closes_to_zero,
+        periods: generated
+            .periods
+            .into_iter()
+            .map(|p| SchedulePreviewPeriod {
+                period_no: p.period_no,
+                due_date: p.due_date,
+                principal_due: p.principal_due,
+                interest_due: p.interest_due,
+                fee_due: p.fee_due,
+            })
+            .collect(),
+    }))
+}
+
+// ── Origination ───────────────────────────────────────────────────────────
+
+/// A loan application.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ApplicationResponse {
+    pub id: Uuid,
+    pub customer_id: Uuid,
+    pub loan_product_id: Uuid,
+    pub requested_amount: Decimal,
+    pub requested_term_months: i32,
+    pub denomination: String,
+    pub status: String,
+    pub decision_reason: Option<String>,
+}
+
+/// Submit an application.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CreateApplicationRequest {
+    pub customer_id: Uuid,
+    pub loan_product_id: Uuid,
+    pub requested_amount: Decimal,
+    pub requested_term_months: i32,
+    #[serde(default)]
+    pub denomination: Option<String>,
+}
+
+const APPLICATION_COLUMNS: &str = "id, customer_id, loan_product_id, requested_amount, \
+     requested_term_months, denomination, status, decision_reason";
+
+fn row_to_application(row: &sqlx::postgres::PgRow) -> ApplicationResponse {
+    ApplicationResponse {
+        id: row.get("id"),
+        customer_id: row.get("customer_id"),
+        loan_product_id: row.get("loan_product_id"),
+        requested_amount: row.get("requested_amount"),
+        requested_term_months: row.get("requested_term_months"),
+        denomination: row.get("denomination"),
+        status: row.get("status"),
+        decision_reason: row.get("decision_reason"),
+    }
+}
+
+/// `POST /v1/applications` - submit a loan application.
+#[utoipa::path(
+    post,
+    path = "/v1/applications",
+    request_body = CreateApplicationRequest,
+    responses(
+        (status = 200, body = ApplicationResponse),
+        (status = 404, description = "Product not found"),
+        (status = 422, description = "Amount or term out of range"),
+    ),
+    security(("bank8:lending:applications:write" = [])),
+    tag = "lending",
+)]
+pub async fn create_application(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateApplicationRequest>,
+) -> Result<Json<ApplicationResponse>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:lending:applications:write"),
+    )
+    .await?;
+
+    if req.requested_amount <= Decimal::ZERO {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "requested_amount must be positive".into(),
+        ));
+    }
+    if req.requested_term_months <= 0 {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "requested_term_months must be positive".into(),
+        ));
+    }
+
+    let mut tx = state.pool.begin().await.map_err(crate::errors::err_db)?;
+    set_tenant_context(&mut tx, a.env_id()).await;
+
+    let product: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM loan_products WHERE id = $1 AND env_id = $2")
+            .bind(req.loan_product_id)
+            .bind(a.env_id())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(crate::errors::err_db)?;
+    if product.is_none() {
+        return Err((StatusCode::NOT_FOUND, "loan product not found".into()));
+    }
+
+    let denomination = req
+        .denomination
+        .clone()
+        .unwrap_or_else(|| state.config.default_denomination.clone());
+
+    let row = sqlx::query(&format!(
+        r#"INSERT INTO loan_applications
+             (env_id, customer_id, loan_product_id, requested_amount,
+              requested_term_months, denomination, status)
+           VALUES ($1,$2,$3,$4,$5,$6,'submitted')
+           RETURNING {APPLICATION_COLUMNS}"#
+    ))
+    .bind(a.env_id())
+    .bind(req.customer_id)
+    .bind(req.loan_product_id)
+    .bind(req.requested_amount)
+    .bind(req.requested_term_months)
+    .bind(denomination)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(crate::errors::err_db)?;
+    tx.commit().await.map_err(crate::errors::err_db)?;
+
+    emit_event(
+        &state,
+        a.env_id(),
+        "bank8:lending:application:submitted",
+        serde_json::json!({
+            "application_id": row.get::<Uuid, _>("id"),
+            "customer_id": req.customer_id,
+        }),
+    )
+    .await;
+
+    Ok(Json(row_to_application(&row)))
+}
+
+/// Decision request.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct DecideApplicationRequest {
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// `POST /v1/applications/{id}/approve` - approve (audited actor required).
+#[utoipa::path(
+    post,
+    path = "/v1/applications/{id}/approve",
+    params(("id" = Uuid, Path, description = "Application id")),
+    request_body = DecideApplicationRequest,
+    responses(
+        (status = 200, body = ApplicationResponse),
+        (status = 404, description = "Not found"),
+        (status = 409, description = "Application is not awaiting a decision"),
+    ),
+    security(("bank8:lending:applications:write" = [])),
+    tag = "lending",
+)]
+pub async fn approve_application(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(req): Json<DecideApplicationRequest>,
+) -> Result<Json<ApplicationResponse>, (StatusCode, String)> {
+    decide(&state, &headers, id, true, req.reason.as_deref()).await
+}
+
+/// `POST /v1/applications/{id}/reject` - reject (audited actor required).
+#[utoipa::path(
+    post,
+    path = "/v1/applications/{id}/reject",
+    params(("id" = Uuid, Path, description = "Application id")),
+    request_body = DecideApplicationRequest,
+    responses(
+        (status = 200, body = ApplicationResponse),
+        (status = 404, description = "Not found"),
+        (status = 409, description = "Application is not awaiting a decision"),
+    ),
+    security(("bank8:lending:applications:write" = [])),
+    tag = "lending",
+)]
+pub async fn reject_application(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(req): Json<DecideApplicationRequest>,
+) -> Result<Json<ApplicationResponse>, (StatusCode, String)> {
+    decide(&state, &headers, id, false, req.reason.as_deref()).await
+}
+
+async fn decide(
+    state: &AppState,
+    headers: &HeaderMap,
+    id: Uuid,
+    approve: bool,
+    reason: Option<&str>,
+) -> Result<Json<ApplicationResponse>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        headers,
+        sentin8::shield::EvalTarget::new("bank8:lending:applications:write"),
+    )
+    .await?;
+
+    let new_status = if approve { "approved" } else { "rejected" };
+    let mut tx = state.pool.begin().await.map_err(crate::errors::err_db)?;
+    set_tenant_context(&mut tx, a.env_id()).await;
+
+    // The guard is in the WHERE clause, so a lost race cannot double-decide.
+    let row = sqlx::query(&format!(
+        r#"UPDATE loan_applications
+              SET status = $3, decided_by = $4, decided_at = now(),
+                  decision_reason = COALESCE($5, decision_reason), updated_at = now()
+            WHERE id = $1 AND env_id = $2 AND status = 'submitted'
+            RETURNING {APPLICATION_COLUMNS}"#
+    ))
+    .bind(id)
+    .bind(a.env_id())
+    .bind(new_status)
+    .bind(a.subject())
+    .bind(reason)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(crate::errors::err_db)?;
+
+    let Some(row) = row else {
+        // Distinguish "does not exist" from "already decided".
+        let exists: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM loan_applications WHERE id = $1 AND env_id = $2",
+        )
+        .bind(id)
+        .bind(a.env_id())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(crate::errors::err_db)?;
+        return Err(match exists {
+            None => (StatusCode::NOT_FOUND, "application not found".into()),
+            Some(s) => (
+                StatusCode::CONFLICT,
+                format!("application is '{s}' and cannot be decided"),
+            ),
+        });
+    };
+    tx.commit().await.map_err(crate::errors::err_db)?;
+
+    emit_event(
+        state,
+        a.env_id(),
+        if approve {
+            "bank8:lending:application:approved"
+        } else {
+            "bank8:lending:application:rejected"
+        },
+        serde_json::json!({ "application_id": id, "actor": a.subject() }),
+    )
+    .await;
+
+    Ok(Json(row_to_application(&row)))
+}
+
+// ── Loans ─────────────────────────────────────────────────────────────────
+
+/// A loan.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct LoanResponse {
+    pub id: Uuid,
+    pub customer_id: Uuid,
+    pub ledger_account_id: Option<Uuid>,
+    pub denomination: String,
+    pub commitment: Decimal,
+    pub principal_disbursed: Decimal,
+    pub annual_rate: Decimal,
+    pub term_months: i32,
+    pub start_date: chrono::NaiveDate,
+    pub status: String,
+    pub schedule_revision: i32,
+}
+
+/// Open a loan from an approved application.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct OpenLoanRequest {
+    pub application_id: Uuid,
+    /// The ledger asset account this loan draws against. When omitted the
+    /// loan opens unbindable - a disbursement will then fail loudly rather
+    /// than guessing an account.
+    #[serde(default)]
+    pub ledger_account_id: Option<Uuid>,
+    #[serde(default)]
+    pub product_version_id: Option<Uuid>,
+}
+
+const LOAN_COLUMNS: &str = "id, customer_id, ledger_account_id, denomination, commitment, \
+     principal_disbursed, annual_rate, term_months, start_date, status, schedule_revision";
+
+fn row_to_loan(row: &sqlx::postgres::PgRow) -> LoanResponse {
+    LoanResponse {
+        id: row.get("id"),
+        customer_id: row.get("customer_id"),
+        ledger_account_id: row.get("ledger_account_id"),
+        denomination: row.get("denomination"),
+        commitment: row.get("commitment"),
+        principal_disbursed: row.get("principal_disbursed"),
+        annual_rate: row.get("annual_rate"),
+        term_months: row.get("term_months"),
+        start_date: row.get("start_date"),
+        status: row.get("status"),
+        schedule_revision: row.get("schedule_revision"),
+    }
+}
+
+/// `POST /v1/loans` - open a loan from an approved application.
+#[utoipa::path(
+    post,
+    path = "/v1/loans",
+    request_body = OpenLoanRequest,
+    responses(
+        (status = 200, body = LoanResponse),
+        (status = 404, description = "Application or product version not found"),
+        (status = 409, description = "Application is not approved, or a loan already exists for it"),
+    ),
+    security(("bank8:lending:loans:write" = [])),
+    tag = "lending",
+)]
+pub async fn open_loan(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<OpenLoanRequest>,
+) -> Result<Json<LoanResponse>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:lending:loans:write"),
+    )
+    .await?;
+
+    let mut tx = state.pool.begin().await.map_err(crate::errors::err_db)?;
+    set_tenant_context(&mut tx, a.env_id()).await;
+
+    let app = sqlx::query(
+        r#"SELECT id, customer_id, loan_product_id, requested_amount,
+                  requested_term_months, denomination, status
+             FROM loan_applications WHERE id = $1 AND env_id = $2"#,
+    )
+    .bind(req.application_id)
+    .bind(a.env_id())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(crate::errors::err_db)?
+    .ok_or((StatusCode::NOT_FOUND, "application not found".into()))?;
+
+    let app_status: String = app.get("status");
+    if app_status != "approved" {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("application is '{app_status}', not 'approved'"),
+        ));
+    }
+
+    // The product version is the loan's pinned terms. Choose the requested
+    // one, else the latest for the product.
+    let version_id: Option<Uuid> = match req.product_version_id {
+        Some(v) => Some(v),
+        None => {
+            let product_id: Uuid = app.get("loan_product_id");
+            sqlx::query_scalar(
+                "SELECT id FROM loan_product_versions
+                  WHERE env_id = $1 AND loan_product_id = $2
+                  ORDER BY version DESC LIMIT 1",
+            )
+            .bind(a.env_id())
+            .bind(product_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(crate::errors::err_db)?
+        }
+    };
+    let Some(version_id) = version_id else {
+        return Err((
+            StatusCode::CONFLICT,
+            "the application's product has no version - author one first".into(),
+        ));
+    };
+    let rate: Decimal = sqlx::query_scalar(
+        "SELECT annual_rate FROM loan_product_versions WHERE id = $1 AND env_id = $2",
+    )
+    .bind(version_id)
+    .bind(a.env_id())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(crate::errors::err_db)?
+    .ok_or((StatusCode::NOT_FOUND, "product version not found".into()))?;
+
+    let start_date = chrono::Utc::now().date_naive();
+    let term: i32 = app.get("requested_term_months");
+    let maturity = domain::add_months_clamped(start_date, term);
+
+    let row = sqlx::query(&format!(
+        r#"INSERT INTO loans
+             (env_id, application_id, customer_id, loan_product_version_id,
+              ledger_account_id, denomination, commitment, annual_rate,
+              term_months, start_date, maturity_date, status)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'opened')
+           RETURNING {LOAN_COLUMNS}"#
+    ))
+    .bind(a.env_id())
+    .bind(req.application_id)
+    .bind(app.get::<Uuid, _>("customer_id"))
+    .bind(version_id)
+    .bind(req.ledger_account_id)
+    .bind(app.get::<String, _>("denomination"))
+    .bind(app.get::<Decimal, _>("requested_amount"))
+    .bind(rate)
+    .bind(term)
+    .bind(start_date)
+    .bind(maturity)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(crate::errors::err_db)?;
+    let loan_id: Uuid = row.get("id");
+
+    // Generate and persist revision 1 so the loan has a schedule from day
+    // one - a loan with no schedule cannot accrue or age.
+    let principal: Decimal = app.get("requested_amount");
+    let version_row = sqlx::query(
+        "SELECT amortization_method, interest_method, day_count
+           FROM loan_product_versions WHERE id = $1",
+    )
+    .bind(version_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(crate::errors::err_db)?;
+    write_schedule_revision(
+        &mut tx,
+        &state,
+        a.env_id(),
+        loan_id,
+        principal,
+        term,
+        rate,
+        start_date,
+        &version_row.get::<String, _>("amortization_method"),
+        &version_row.get::<String, _>("interest_method"),
+        &version_row.get::<String, _>("day_count"),
+        1,
+    )
+    .await?;
+
+    tx.commit().await.map_err(crate::errors::err_db)?;
+
+    emit_event(
+        &state,
+        a.env_id(),
+        "bank8:lending:loan:opened",
+        serde_json::json!({ "loan_id": loan_id, "application_id": req.application_id }),
+    )
+    .await;
+
+    Ok(Json(row_to_loan(&row)))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_schedule_revision(
+    conn: &mut sqlx::PgConnection,
+    state: &AppState,
+    env_id: Uuid,
+    loan_id: Uuid,
+    principal: Decimal,
+    term_months: i32,
+    annual_rate: Decimal,
+    start_date: chrono::NaiveDate,
+    amortization_method: &str,
+    interest_method: &str,
+    day_count: &str,
+    revision: i32,
+) -> Result<Uuid, (StatusCode, String)> {
+    let input = ScheduleInput {
+        principal,
+        term_months,
+        annual_rate,
+        method: AmortizationMethod::from_str(amortization_method).ok_or((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "stored amortization_method unrecognised".to_string(),
+        ))?,
+        interest_method: InterestMethod::from_str(interest_method).ok_or((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "stored interest_method unrecognised".to_string(),
+        ))?,
+        day_count: DayCount::from_str(day_count).ok_or((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "stored day_count unrecognised".to_string(),
+        ))?,
+        start_date,
+        scale: state.config.currency_scale,
+        fee_per_period: Decimal::ZERO,
+    };
+    let generated = domain::generate_schedule(&input).map_err(|e| {
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("schedule rejected: {e}"),
+        )
+    })?;
+
+    let schedule_row = sqlx::query(
+        r#"INSERT INTO loan_schedules
+             (env_id, loan_id, revision, status, principal_total, interest_total, fee_total)
+           VALUES ($1,$2,$3,'active',$4,$5,$6) RETURNING id"#,
+    )
+    .bind(env_id)
+    .bind(loan_id)
+    .bind(revision)
+    .bind(generated.principal_total)
+    .bind(generated.interest_total)
+    .bind(generated.fee_total)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(crate::errors::err_db)?;
+    let schedule_id: Uuid = schedule_row.get("id");
+
+    for p in &generated.periods {
+        sqlx::query(
+            r#"INSERT INTO loan_schedule_periods
+                 (env_id, schedule_id, period_no, due_date,
+                  principal_due, interest_due, fee_due)
+               VALUES ($1,$2,$3,$4,$5,$6,$7)"#,
+        )
+        .bind(env_id)
+        .bind(schedule_id)
+        .bind(p.period_no)
+        .bind(p.due_date)
+        .bind(p.principal_due)
+        .bind(p.interest_due)
+        .bind(p.fee_due)
+        .execute(&mut *conn)
+        .await
+        .map_err(crate::errors::err_db)?;
+    }
+    Ok(schedule_id)
+}
+
+/// `GET /v1/loans` - list loans.
+#[utoipa::path(
+    get,
+    path = "/v1/loans",
+    responses(
+        (status = 200, body = [LoanResponse]),
+        (status = 403, description = "Missing bank8:lending:loans:read scope"),
+    ),
+    security(("bank8:lending:loans:read" = [])),
+    tag = "lending",
+)]
+pub async fn list_loans(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<LoanResponse>>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:lending:loans:read"),
+    )
+    .await?;
+    let mut conn = state.pool.begin().await.map_err(crate::errors::err_db)?;
+    set_tenant_context(&mut conn, a.env_id()).await;
+    let rows = sqlx::query(&format!(
+        "SELECT {LOAN_COLUMNS} FROM loans WHERE env_id = $1 ORDER BY created_at DESC LIMIT 200"
+    ))
+    .bind(a.env_id())
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(crate::errors::err_db)?;
+    Ok(Json(rows.iter().map(row_to_loan).collect()))
+}
+
+/// `GET /v1/loans/{id}` - read one loan.
+#[utoipa::path(
+    get,
+    path = "/v1/loans/{id}",
+    params(("id" = Uuid, Path, description = "Loan id")),
+    responses(
+        (status = 200, body = LoanResponse),
+        (status = 404, description = "Not found"),
+    ),
+    security(("bank8:lending:loans:read" = [])),
+    tag = "lending",
+)]
+pub async fn get_loan(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<LoanResponse>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:lending:loans:read"),
+    )
+    .await?;
+    let mut conn = state.pool.begin().await.map_err(crate::errors::err_db)?;
+    set_tenant_context(&mut conn, a.env_id()).await;
+    let row = sqlx::query(&format!(
+        "SELECT {LOAN_COLUMNS} FROM loans WHERE id = $1 AND env_id = $2"
+    ))
+    .bind(id)
+    .bind(a.env_id())
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(crate::errors::err_db)?
+    .ok_or((StatusCode::NOT_FOUND, "loan not found".into()))?;
+    Ok(Json(row_to_loan(&row)))
+}
+
+/// A schedule period with its paid state.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SchedulePeriodResponse {
+    pub period_no: i32,
+    pub due_date: chrono::NaiveDate,
+    pub principal_due: Decimal,
+    pub interest_due: Decimal,
+    pub fee_due: Decimal,
+    pub principal_paid: Decimal,
+    pub interest_paid: Decimal,
+    pub fee_paid: Decimal,
+    pub status: String,
+}
+
+/// `GET /v1/loans/{id}/schedule` - the active schedule revision.
+#[utoipa::path(
+    get,
+    path = "/v1/loans/{id}/schedule",
+    params(("id" = Uuid, Path, description = "Loan id")),
+    responses(
+        (status = 200, body = [SchedulePeriodResponse]),
+        (status = 404, description = "Loan or active schedule not found"),
+    ),
+    security(("bank8:lending:loans:read" = [])),
+    tag = "lending",
+)]
+pub async fn get_loan_schedule(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Vec<SchedulePeriodResponse>>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:lending:loans:read"),
+    )
+    .await?;
+    let mut conn = state.pool.begin().await.map_err(crate::errors::err_db)?;
+    set_tenant_context(&mut conn, a.env_id()).await;
+    let schedule_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM loan_schedules
+          WHERE env_id = $1 AND loan_id = $2 AND status = 'active'
+          ORDER BY revision DESC LIMIT 1",
+    )
+    .bind(a.env_id())
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(crate::errors::err_db)?;
+    let Some(schedule_id) = schedule_id else {
+        return Err((StatusCode::NOT_FOUND, "no active schedule for loan".into()));
+    };
+    let rows = sqlx::query(
+        r#"SELECT period_no, due_date, principal_due, interest_due, fee_due,
+                  principal_paid, interest_paid, fee_paid, status
+             FROM loan_schedule_periods
+            WHERE env_id = $1 AND schedule_id = $2 ORDER BY period_no"#,
+    )
+    .bind(a.env_id())
+    .bind(schedule_id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(crate::errors::err_db)?;
+    Ok(Json(
+        rows.iter()
+            .map(|r| SchedulePeriodResponse {
+                period_no: r.get("period_no"),
+                due_date: r.get("due_date"),
+                principal_due: r.get("principal_due"),
+                interest_due: r.get("interest_due"),
+                fee_due: r.get("fee_due"),
+                principal_paid: r.get("principal_paid"),
+                interest_paid: r.get("interest_paid"),
+                fee_paid: r.get("fee_paid"),
+                status: r.get("status"),
+            })
+            .collect(),
+    ))
+}
+
+// ── Money movement: disbursement and repayment ────────────────────────────
+
+/// Disbursement request.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct DisburseRequest {
+    pub amount: Decimal,
+    /// Customer account the principal lands in.
+    pub destination_account_id: Uuid,
+    #[serde(default)]
+    pub reference: Option<String>,
+}
+
+/// Repayment request.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct RepayRequest {
+    pub amount: Decimal,
+    /// Customer account the repayment is taken from.
+    pub source_account_id: Uuid,
+    #[serde(default)]
+    pub reference: Option<String>,
+}
+
+/// Ack for a money movement.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MovementAck {
+    pub loan_id: Uuid,
+    pub loan_transaction_id: Uuid,
+    pub ledger_posting_id: Uuid,
+    pub kind: String,
+    pub amount: Decimal,
+    pub status: String,
+}
+
+/// `POST /v1/loans/{id}/disburse` - post principal to the borrower.
+///
+/// Guarded (opened/disbursed, within commitment), then ONE ledger posting:
+/// `WITHDRAWAL` from the borrower's account to the loan account.
+#[utoipa::path(
+    post,
+    path = "/v1/loans/{id}/disburse",
+    params(("id" = Uuid, Path, description = "Loan id")),
+    request_body = DisburseRequest,
+    responses(
+        (status = 200, body = MovementAck),
+        (status = 404, description = "Loan not found"),
+        (status = 409, description = "Loan not open, or amount exceeds the remaining commitment"),
+        (status = 502, description = "Ledger refused the posting"),
+    ),
+    security(("bank8:lending:loans:write" = [])),
+    tag = "lending",
+)]
+pub async fn disburse_loan(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(req): Json<DisburseRequest>,
+) -> Result<Json<MovementAck>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:lending:loans:write"),
+    )
+    .await?;
+
+    if req.amount <= Decimal::ZERO {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "amount must be positive".into(),
+        ));
+    }
+
+    let mut tx = state.pool.begin().await.map_err(crate::errors::err_db)?;
+    set_tenant_context(&mut tx, a.env_id()).await;
+
+    // Row-lock the loan so two concurrent disbursements cannot both pass the
+    // commitment check.
+    let loan = sqlx::query(
+        r#"SELECT id, denomination, commitment, principal_disbursed,
+                  ledger_account_id, status
+             FROM loans WHERE id = $1 AND env_id = $2 FOR UPDATE"#,
+    )
+    .bind(id)
+    .bind(a.env_id())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(crate::errors::err_db)?
+    .ok_or((StatusCode::NOT_FOUND, "loan not found".into()))?;
+
+    let status: String = loan.get("status");
+    if status != "opened" && status != "disbursed" {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("loan is '{status}' and cannot be disbursed"),
+        ));
+    }
+    let loan_account: Option<Uuid> = loan.get("ledger_account_id");
+    let Some(loan_account) = loan_account else {
+        return Err((
+            StatusCode::CONFLICT,
+            "loan is not bound to a ledger account - open it with ledger_account_id".into(),
+        ));
+    };
+    let commitment: Decimal = loan.get("commitment");
+    let disbursed: Decimal = loan.get("principal_disbursed");
+    let remaining = commitment - disbursed;
+    if req.amount > remaining {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("amount {} exceeds remaining commitment {remaining}", req.amount),
+        ));
+    }
+    let denomination: String = loan.get("denomination");
+    let reference = req
+        .reference
+        .clone()
+        .unwrap_or_else(|| format!("disb-{id}"));
+    let idem = format!("loan:{id}:disbursement:{reference}");
+
+    // ── The money movement: WITHDRAWAL customer account -> loan account.
+    let posting_id = post_to_ledger(
+        &state,
+        &format!("lending-disb-{id}-{reference}"),
+        &idem,
+        "WITHDRAWAL",
+        req.destination_account_id,
+        loan_account,
+        req.amount,
+        &denomination,
+        "loan disbursement",
+    )
+    .await?;
+
+    let txn = sqlx::query(
+        r#"INSERT INTO loan_transactions
+             (env_id, loan_id, kind, amount, denomination, value_date,
+              ledger_posting_id, idempotency_key, created_by)
+           VALUES ($1,$2,'disbursement',$3,$4,now(),$5,$6,$7)
+           ON CONFLICT (env_id, idempotency_key) DO NOTHING
+           RETURNING id"#,
+    )
+    .bind(a.env_id())
+    .bind(id)
+    .bind(req.amount)
+    .bind(&denomination)
+    .bind(posting_id)
+    .bind(&idem)
+    .bind(a.subject())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(crate::errors::err_db)?;
+    let Some(txn) = txn else {
+        return Err((
+            StatusCode::CONFLICT,
+            "this disbursement has already been applied".into(),
+        ));
+    };
+    let txn_id: Uuid = txn.get("id");
+
+    sqlx::query(
+        r#"UPDATE loans SET principal_disbursed = principal_disbursed + $3,
+                           status = 'disbursed', updated_at = now()
+            WHERE id = $1 AND env_id = $2"#,
+    )
+    .bind(id)
+    .bind(a.env_id())
+    .bind(req.amount)
+    .execute(&mut *tx)
+    .await
+    .map_err(crate::errors::err_db)?;
+
+    tx.commit().await.map_err(crate::errors::err_db)?;
+
+    emit_event(
+        &state,
+        a.env_id(),
+        "bank8:lending:loan:disbursed",
+        serde_json::json!({
+            "loan_id": id,
+            "amount": req.amount.to_string(),
+            "posting_id": posting_id,
+        }),
+    )
+    .await;
+
+    Ok(Json(MovementAck {
+        loan_id: id,
+        loan_transaction_id: txn_id,
+        ledger_posting_id: posting_id,
+        kind: "disbursement".into(),
+        amount: req.amount,
+        status: "completed".into(),
+    }))
+}
+
+/// `POST /v1/loans/{id}/repay` - apply a repayment in the product's order.
+///
+/// Posts `WITHDRAWAL` from the borrower to the loan account, then splits the
+/// amount across the schedule's buckets in the declared precedence and
+/// persists the split so the repayment is explainable afterwards.
+#[utoipa::path(
+    post,
+    path = "/v1/loans/{id}/repay",
+    params(("id" = Uuid, Path, description = "Loan id")),
+    request_body = RepayRequest,
+    responses(
+        (status = 200, body = MovementAck),
+        (status = 404, description = "Loan not found"),
+        (status = 409, description = "Loan is not disbursed"),
+        (status = 502, description = "Ledger refused the posting"),
+    ),
+    security(("bank8:lending:loans:write" = [])),
+    tag = "lending",
+)]
+pub async fn repay_loan(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(req): Json<RepayRequest>,
+) -> Result<Json<MovementAck>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:lending:loans:write"),
+    )
+    .await?;
+
+    if req.amount <= Decimal::ZERO {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "amount must be positive".into(),
+        ));
+    }
+
+    let mut tx = state.pool.begin().await.map_err(crate::errors::err_db)?;
+    set_tenant_context(&mut tx, a.env_id()).await;
+
+    let loan = sqlx::query(
+        r#"SELECT id, denomination, ledger_account_id, status, loan_product_version_id
+             FROM loans WHERE id = $1 AND env_id = $2 FOR UPDATE"#,
+    )
+    .bind(id)
+    .bind(a.env_id())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(crate::errors::err_db)?
+    .ok_or((StatusCode::NOT_FOUND, "loan not found".into()))?;
+
+    let status: String = loan.get("status");
+    if status == "opened" {
+        return Err((
+            StatusCode::CONFLICT,
+            "loan has not been disbursed - nothing to repay".into(),
+        ));
+    }
+    if status == "written_off" || status == "closed" {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("loan is '{status}' and cannot accept repayment"),
+        ));
+    }
+    let loan_account: Option<Uuid> = loan.get("ledger_account_id");
+    let Some(loan_account) = loan_account else {
+        return Err((
+            StatusCode::CONFLICT,
+            "loan is not bound to a ledger account".into(),
+        ));
+    };
+    let denomination: String = loan.get("denomination");
+    let version_id: Uuid = loan.get("loan_product_version_id");
+    let allocation_order: String = sqlx::query_scalar(
+        "SELECT allocation_order FROM loan_product_versions WHERE id = $1",
+    )
+    .bind(version_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(crate::errors::err_db)?
+    .unwrap_or_else(|| "penalty,fee,interest,principal".to_string());
+
+    // Outstanding per bucket from the active schedule.
+    let periods = sqlx::query(
+        r#"SELECT p.period_no, p.principal_due, p.interest_due, p.fee_due,
+                  p.principal_paid, p.interest_paid, p.fee_paid
+             FROM loan_schedule_periods p
+             JOIN loan_schedules s ON s.id = p.schedule_id
+            WHERE s.env_id = $1 AND s.loan_id = $2 AND s.status = 'active'
+            ORDER BY p.period_no"#,
+    )
+    .bind(a.env_id())
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(crate::errors::err_db)?;
+
+    let mut outstanding = Outstanding::default();
+    for p in &periods {
+        let principal_due: Decimal = p.get("principal_due");
+        let interest_due: Decimal = p.get("interest_due");
+        let fee_due: Decimal = p.get("fee_due");
+        let principal_paid: Decimal = p.get("principal_paid");
+        let interest_paid: Decimal = p.get("interest_paid");
+        let fee_paid: Decimal = p.get("fee_paid");
+        outstanding.principal += (principal_due - principal_paid).max(Decimal::ZERO);
+        outstanding.interest += (interest_due - interest_paid).max(Decimal::ZERO);
+        outstanding.fee += (fee_due - fee_paid).max(Decimal::ZERO);
+    }
+
+    let order = domain::parse_allocation_order(&allocation_order);
+    let allocation = domain::allocate_payment(&outstanding, req.amount, &order);
+
+    let reference = req.reference.clone().unwrap_or_else(|| format!("repay-{id}"));
+    let idem = format!("loan:{id}:repayment:{reference}");
+
+    let posting_id = post_to_ledger(
+        &state,
+        &format!("lending-repay-{id}-{reference}"),
+        &idem,
+        "WITHDRAWAL",
+        req.source_account_id,
+        loan_account,
+        req.amount,
+        &denomination,
+        "loan repayment",
+    )
+    .await?;
+
+    let txn = sqlx::query(
+        r#"INSERT INTO loan_transactions
+             (env_id, loan_id, kind, amount, denomination, value_date,
+              ledger_posting_id, idempotency_key, created_by)
+           VALUES ($1,$2,'repayment',$3,$4,now(),$5,$6,$7)
+           ON CONFLICT (env_id, idempotency_key) DO NOTHING
+           RETURNING id"#,
+    )
+    .bind(a.env_id())
+    .bind(id)
+    .bind(req.amount)
+    .bind(&denomination)
+    .bind(posting_id)
+    .bind(&idem)
+    .bind(a.subject())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(crate::errors::err_db)?;
+    let Some(txn) = txn else {
+        return Err((
+            StatusCode::CONFLICT,
+            "this repayment has already been applied".into(),
+        ));
+    };
+    let txn_id: Uuid = txn.get("id");
+
+    // Persist the split against period 1 as the allocation record (the
+    // schedule's paid columns are advanced below period by period).
+    if let Some(first) = periods.first() {
+        sqlx::query(
+            r#"INSERT INTO payment_allocations
+                 (env_id, loan_transaction_id, period_no, penalty_amount,
+                  fee_amount, interest_amount, principal_amount)
+               VALUES ($1,$2,$3,$4,$5,$6,$7)"#,
+        )
+        .bind(a.env_id())
+        .bind(txn_id)
+        .bind(first.get::<i32, _>("period_no"))
+        .bind(allocation.penalty)
+        .bind(allocation.fee)
+        .bind(allocation.interest)
+        .bind(allocation.principal)
+        .execute(&mut *tx)
+        .await
+        .map_err(crate::errors::err_db)?;
+    }
+
+    // Advance the schedule: apply interest and principal oldest-period first.
+    let mut remaining_interest = allocation.interest;
+    let mut remaining_principal = allocation.principal;
+    for p in &periods {
+        if remaining_interest <= Decimal::ZERO && remaining_principal <= Decimal::ZERO {
+            break;
+        }
+        let period_no: i32 = p.get("period_no");
+        let interest_out = (p.get::<Decimal, _>("interest_due")
+            - p.get::<Decimal, _>("interest_paid"))
+        .max(Decimal::ZERO);
+        let principal_out = (p.get::<Decimal, _>("principal_due")
+            - p.get::<Decimal, _>("principal_paid"))
+        .max(Decimal::ZERO);
+
+        let apply_i = interest_out.min(remaining_interest);
+        let apply_p = principal_out.min(remaining_principal);
+        remaining_interest -= apply_i;
+        remaining_principal -= apply_p;
+
+        if apply_i == Decimal::ZERO && apply_p == Decimal::ZERO {
+            continue;
+        }
+        sqlx::query(
+            r#"UPDATE loan_schedule_periods
+                  SET interest_paid = interest_paid + $3,
+                      principal_paid = principal_paid + $4,
+                      status = CASE
+                        WHEN principal_paid + $4 >= principal_due
+                         AND interest_paid + $3 >= interest_due
+                         AND fee_paid >= fee_due THEN 'paid'
+                        ELSE 'partial' END
+                WHERE schedule_id = (
+                        SELECT id FROM loan_schedules
+                         WHERE env_id = $1 AND loan_id = $2 AND status = 'active'
+                         ORDER BY revision DESC LIMIT 1)
+                  AND env_id = $1 AND period_no = $5"#,
+        )
+        .bind(a.env_id())
+        .bind(id)
+        .bind(apply_i)
+        .bind(apply_p)
+        .bind(period_no)
+        .execute(&mut *tx)
+        .await
+        .map_err(crate::errors::err_db)?;
+    }
+
+    tx.commit().await.map_err(crate::errors::err_db)?;
+
+    emit_event(
+        &state,
+        a.env_id(),
+        "bank8:lending:loan:repayment:applied",
+        serde_json::json!({
+            "loan_id": id,
+            "amount": req.amount.to_string(),
+            "principal": allocation.principal.to_string(),
+            "interest": allocation.interest.to_string(),
+            "overpayment": allocation.overpayment.to_string(),
+            "posting_id": posting_id,
+        }),
+    )
+    .await;
+
+    Ok(Json(MovementAck {
+        loan_id: id,
+        loan_transaction_id: txn_id,
+        ledger_posting_id: posting_id,
+        kind: "repayment".into(),
+        amount: req.amount,
+        status: "completed".into(),
+    }))
+}
+
+/// Submit one posting instruction to the ledger's public API.
+///
+/// This is the ONLY path by which lending moves money. The call presents
+/// this service's workload CERTIFICATE in the TLS handshake (CERTFREE-4V:
+/// the handshake is the identity) - no bearer token is carried, cached, or
+/// forwarded from the caller. A ledger refusal is surfaced with the
+/// ledger's own status and body rather than rewritten, so an operator sees
+/// the real reason (module guard, balance, idempotency).
+#[allow(clippy::too_many_arguments)]
+async fn post_to_ledger(
+    state: &AppState,
+    batch_id: &str,
+    idempotency_key: &str,
+    instruction_type: &str,
+    debit_account: Uuid,
+    credit_account: Uuid,
+    amount: Decimal,
+    denomination: &str,
+    description: &str,
+) -> Result<Uuid, (StatusCode, String)> {
+    let Some(http) = state.config.ledger_http.as_ref() else {
+        // Fail closed: without the certificate-presenting transport the
+        // money path must refuse rather than fall back to a weaker channel.
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "lending ledger transport unavailable - workload certificate not minted".into(),
+        ));
+    };
+
+    let body = serde_json::json!({
+        "batch_id": batch_id,
+        "idempotency_key": idempotency_key,
+        "dry_run": false,
+        "instructions": [{
+            "instruction_type": instruction_type,
+            "debit_account": debit_account,
+            "credit_account": credit_account,
+            "amount": amount.to_string(),
+            "denomination": denomination,
+            "description": description,
+        }],
+    });
+
+    let url = format!(
+        "{}/v1/postings",
+        state.config.sentin8_ledger_url.trim_end_matches('/')
+    );
+    let resp = http.post(&url).json(&body).send().await.map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            format!("ledger reachable? {e}"),
+        )
+    })?;
+
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        // Fail closed: no local money state is recorded for a rejected
+        // posting, and the ledger's reason is passed through verbatim.
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            format!("ledger rejected posting: {status} {text}"),
+        ));
+    }
+    let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            format!("ledger response unparsable: {e}"),
+        )
+    })?;
+    parsed
+        .get("id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .ok_or((
+            StatusCode::BAD_GATEWAY,
+            "ledger response carried no posting id".into(),
+        ))
+}
+
+// ── Collections ───────────────────────────────────────────────────────────
+
+/// A collections-queue entry.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CollectionsEntry {
+    pub loan_id: Uuid,
+    pub customer_id: Uuid,
+    pub state: String,
+    pub days_overdue: i32,
+    pub arrears_amount: Decimal,
+    pub denomination: String,
+}
+
+/// `GET /v1/collections/queue` - loans in arrears, worst first.
+#[utoipa::path(
+    get,
+    path = "/v1/collections/queue",
+    responses(
+        (status = 200, body = [CollectionsEntry]),
+        (status = 403, description = "Missing bank8:lending:collections:read scope"),
+    ),
+    security(("bank8:lending:collections:read" = [])),
+    tag = "lending",
+)]
+pub async fn collections_queue(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<CollectionsEntry>>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:lending:collections:read"),
+    )
+    .await?;
+    let mut conn = state.pool.begin().await.map_err(crate::errors::err_db)?;
+    set_tenant_context(&mut conn, a.env_id()).await;
+    let rows = sqlx::query(
+        r#"SELECT d.loan_id, l.customer_id, d.state, d.days_overdue,
+                  d.arrears_amount, l.denomination
+             FROM delinquency_state d
+             JOIN loans l ON l.id = d.loan_id AND l.env_id = d.env_id
+            WHERE d.env_id = $1 AND d.state = 'delinquent'
+            ORDER BY d.days_overdue DESC, d.arrears_amount DESC LIMIT 200"#,
+    )
+    .bind(a.env_id())
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(crate::errors::err_db)?;
+    Ok(Json(
+        rows.iter()
+            .map(|r| CollectionsEntry {
+                loan_id: r.get("loan_id"),
+                customer_id: r.get("customer_id"),
+                state: r.get("state"),
+                days_overdue: r.get("days_overdue"),
+                arrears_amount: r.get("arrears_amount"),
+                denomination: r.get("denomination"),
+            })
+            .collect(),
+    ))
+}
+
+/// `GET /v1/loans/{id}/arrears` - arrears computed from the schedule.
+#[utoipa::path(
+    get,
+    path = "/v1/loans/{id}/arrears",
+    params(("id" = Uuid, Path, description = "Loan id")),
+    responses(
+        (status = 200, body = ArrearsResponse),
+        (status = 404, description = "Loan not found"),
+    ),
+    security(("bank8:lending:loans:read" = [])),
+    tag = "lending",
+)]
+pub async fn get_loan_arrears(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ArrearsResponse>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:lending:loans:read"),
+    )
+    .await?;
+    let mut conn = state.pool.begin().await.map_err(crate::errors::err_db)?;
+    set_tenant_context(&mut conn, a.env_id()).await;
+
+    let grace_days: i32 = sqlx::query_scalar(
+        r#"SELECT v.grace_days FROM loans l
+             JOIN loan_product_versions v ON v.id = l.loan_product_version_id
+            WHERE l.id = $1 AND l.env_id = $2"#,
+    )
+    .bind(id)
+    .bind(a.env_id())
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(crate::errors::err_db)?
+    .ok_or((StatusCode::NOT_FOUND, "loan not found".into()))?;
+
+    let rows = sqlx::query(
+        r#"SELECT p.period_no, p.due_date, p.principal_due, p.interest_due,
+                  p.fee_due, p.principal_paid, p.interest_paid, p.fee_paid
+             FROM loan_schedule_periods p
+             JOIN loan_schedules s ON s.id = p.schedule_id
+            WHERE s.env_id = $1 AND s.loan_id = $2 AND s.status = 'active'
+            ORDER BY p.period_no"#,
+    )
+    .bind(a.env_id())
+    .bind(id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(crate::errors::err_db)?;
+
+    let periods: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            (
+                domain::SchedulePeriod {
+                    period_no: r.get("period_no"),
+                    due_date: r.get("due_date"),
+                    principal_due: r.get("principal_due"),
+                    interest_due: r.get("interest_due"),
+                    fee_due: r.get("fee_due"),
+                },
+                r.get::<Decimal, _>("principal_paid"),
+                r.get::<Decimal, _>("interest_paid"),
+                r.get::<Decimal, _>("fee_paid"),
+            )
+        })
+        .collect();
+
+    let arrears = domain::compute_arrears(
+        &periods,
+        chrono::Utc::now().date_naive(),
+        grace_days as i64,
+    );
+
+    Ok(Json(ArrearsResponse {
+        loan_id: id,
+        days_overdue: arrears.days_overdue,
+        amount: arrears.amount,
+        oldest_due_date: arrears.oldest_due_date,
+    }))
+}
+
+/// Arrears for a loan.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ArrearsResponse {
+    pub loan_id: Uuid,
+    pub days_overdue: i32,
+    pub amount: Decimal,
+    pub oldest_due_date: Option<chrono::NaiveDate>,
+}
+
+// ── Lifecycle: write-off and restructure ──────────────────────────────────
+
+/// Write-off request.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct WriteOffRequest {
+    pub reason: String,
+    /// Bank-side account the outstanding balance is written off against.
+    pub write_off_account_id: Uuid,
+    #[serde(default)]
+    pub kind: Option<String>,
+}
+
+/// `POST /v1/loans/{id}/write-off` - recognise the loss and terminally close.
+#[utoipa::path(
+    post,
+    path = "/v1/loans/{id}/write-off",
+    params(("id" = Uuid, Path, description = "Loan id")),
+    request_body = WriteOffRequest,
+    responses(
+        (status = 200, body = MovementAck),
+        (status = 404, description = "Loan not found"),
+        (status = 409, description = "Loan already terminal, or nothing outstanding"),
+        (status = 502, description = "Ledger refused the posting"),
+    ),
+    security(("bank8:lending:loans:write" = [])),
+    tag = "lending",
+)]
+pub async fn write_off_loan(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(req): Json<WriteOffRequest>,
+) -> Result<Json<MovementAck>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:lending:loans:write"),
+    )
+    .await?;
+
+    let kind = req.kind.clone().unwrap_or_else(|| "write_off".to_string());
+    if kind != "write_off" && kind != "charge_off" {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "kind must be write_off|charge_off".into(),
+        ));
+    }
+    if req.reason.trim().is_empty() {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "reason is required for a write-off".into(),
+        ));
+    }
+
+    let mut tx = state.pool.begin().await.map_err(crate::errors::err_db)?;
+    set_tenant_context(&mut tx, a.env_id()).await;
+
+    let loan = sqlx::query(
+        r#"SELECT id, denomination, ledger_account_id, status
+             FROM loans WHERE id = $1 AND env_id = $2 FOR UPDATE"#,
+    )
+    .bind(id)
+    .bind(a.env_id())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(crate::errors::err_db)?
+    .ok_or((StatusCode::NOT_FOUND, "loan not found".into()))?;
+
+    let status: String = loan.get("status");
+    if status == "written_off" || status == "closed" {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("loan is already '{status}'"),
+        ));
+    }
+    let loan_account: Option<Uuid> = loan.get("ledger_account_id");
+    let Some(loan_account) = loan_account else {
+        return Err((
+            StatusCode::CONFLICT,
+            "loan is not bound to a ledger account".into(),
+        ));
+    };
+    let denomination: String = loan.get("denomination");
+
+    // Outstanding principal + interest from the active schedule.
+    let outstanding: Option<(Decimal, Decimal)> = sqlx::query_as(
+        r#"SELECT COALESCE(SUM(p.principal_due - p.principal_paid), 0),
+                  COALESCE(SUM(p.interest_due - p.interest_paid), 0)
+             FROM loan_schedule_periods p
+             JOIN loan_schedules s ON s.id = p.schedule_id
+            WHERE s.env_id = $1 AND s.loan_id = $2 AND s.status = 'active'"#,
+    )
+    .bind(a.env_id())
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(crate::errors::err_db)?;
+
+    let (principal_out, interest_out) = outstanding.unwrap_or((Decimal::ZERO, Decimal::ZERO));
+    let total = (principal_out + interest_out).max(Decimal::ZERO);
+    if total == Decimal::ZERO {
+        return Err((
+            StatusCode::CONFLICT,
+            "nothing outstanding - the loan is already settled".into(),
+        ));
+    }
+
+    let idem = format!("loan:{id}:{kind}");
+    let posting_id = post_to_ledger(
+        &state,
+        &format!("lending-wo-{id}"),
+        &idem,
+        "WITHDRAWAL",
+        loan_account,
+        req.write_off_account_id,
+        total,
+        &denomination,
+        "loan write-off",
+    )
+    .await?;
+
+    let txn = sqlx::query(
+        r#"INSERT INTO loan_transactions
+             (env_id, loan_id, kind, amount, denomination, value_date,
+              ledger_posting_id, idempotency_key, created_by)
+           VALUES ($1,$2,$3,$4,$5,now(),$6,$7,$8)
+           ON CONFLICT (env_id, idempotency_key) DO NOTHING
+           RETURNING id"#,
+    )
+    .bind(a.env_id())
+    .bind(id)
+    .bind(&kind)
+    .bind(total)
+    .bind(&denomination)
+    .bind(posting_id)
+    .bind(&idem)
+    .bind(a.subject())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(crate::errors::err_db)?;
+    let Some(txn) = txn else {
+        return Err((
+            StatusCode::CONFLICT,
+            "this write-off has already been applied".into(),
+        ));
+    };
+    let txn_id: Uuid = txn.get("id");
+
+    sqlx::query(
+        r#"INSERT INTO write_offs
+             (env_id, loan_id, kind, principal_amount, interest_amount,
+              ledger_posting_id, reason, actor)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8)"#,
+    )
+    .bind(a.env_id())
+    .bind(id)
+    .bind(&kind)
+    .bind(principal_out)
+    .bind(interest_out)
+    .bind(posting_id)
+    .bind(req.reason.trim())
+    .bind(a.subject())
+    .execute(&mut *tx)
+    .await
+    .map_err(crate::errors::err_db)?;
+
+    sqlx::query("UPDATE loans SET status = 'written_off', updated_at = now() WHERE id = $1 AND env_id = $2")
+        .bind(id)
+        .bind(a.env_id())
+        .execute(&mut *tx)
+        .await
+        .map_err(crate::errors::err_db)?;
+
+    // A written-off loan has nothing in arrears.
+    sqlx::query(
+        "UPDATE delinquency_state SET state = 'current', days_overdue = 0,
+                                     arrears_amount = 0, updated_at = now()
+          WHERE env_id = $1 AND loan_id = $2",
+    )
+    .bind(a.env_id())
+    .bind(id)
+    .execute(&mut *tx)
+    .await
+    .map_err(crate::errors::err_db)?;
+
+    tx.commit().await.map_err(crate::errors::err_db)?;
+
+    emit_event(
+        &state,
+        a.env_id(),
+        "bank8:lending:loan:written_off",
+        serde_json::json!({
+            "loan_id": id,
+            "kind": kind,
+            "amount": total.to_string(),
+            "posting_id": posting_id,
+        }),
+    )
+    .await;
+
+    Ok(Json(MovementAck {
+        loan_id: id,
+        loan_transaction_id: txn_id,
+        ledger_posting_id: posting_id,
+        kind,
+        amount: total,
+        status: "completed".into(),
+    }))
+}
+
+// ── Collateral and guarantors (LND-8) ─────────────────────────────────────
+
+/// A registered security item.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CollateralResponse {
+    pub id: Uuid,
+    pub loan_id: Uuid,
+    pub collateral_type: String,
+    pub description: Option<String>,
+    pub valuation: Decimal,
+    pub denomination: String,
+    pub valued_at: chrono::NaiveDate,
+}
+
+/// Register security against a loan.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CreateCollateralRequest {
+    pub collateral_type: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub valuation: Decimal,
+    #[serde(default)]
+    pub denomination: Option<String>,
+    pub valued_at: chrono::NaiveDate,
+}
+
+/// Security coverage for a loan.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CoverageResponse {
+    pub loan_id: Uuid,
+    pub outstanding: Decimal,
+    pub covered: Decimal,
+    pub shortfall: Decimal,
+    pub covered_pct: Decimal,
+}
+
+const COLLATERAL_COLUMNS: &str =
+    "id, loan_id, collateral_type, description, valuation, denomination, valued_at";
+
+/// `GET /v1/loans/{id}/collateral` - security registered against a loan.
+#[utoipa::path(
+    get,
+    path = "/v1/loans/{id}/collateral",
+    params(("id" = Uuid, Path, description = "Loan id")),
+    responses(
+        (status = 200, body = [CollateralResponse]),
+        (status = 403, description = "Missing bank8:lending:collateral:read scope"),
+    ),
+    security(("bank8:lending:collateral:read" = [])),
+    tag = "lending",
+)]
+pub async fn list_collateral(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Vec<CollateralResponse>>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:lending:collateral:read"),
+    )
+    .await?;
+    let mut conn = state.pool.begin().await.map_err(crate::errors::err_db)?;
+    set_tenant_context(&mut conn, a.env_id()).await;
+    let rows = sqlx::query(&format!(
+        "SELECT {COLLATERAL_COLUMNS} FROM collateral
+          WHERE env_id = $1 AND loan_id = $2 ORDER BY created_at"
+    ))
+    .bind(a.env_id())
+    .bind(id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(crate::errors::err_db)?;
+    Ok(Json(
+        rows.iter()
+            .map(|r| CollateralResponse {
+                id: r.get("id"),
+                loan_id: r.get("loan_id"),
+                collateral_type: r.get("collateral_type"),
+                description: r.get("description"),
+                valuation: r.get("valuation"),
+                denomination: r.get("denomination"),
+                valued_at: r.get("valued_at"),
+            })
+            .collect(),
+    ))
+}
+
+/// `POST /v1/loans/{id}/collateral` - register security against a loan.
+#[utoipa::path(
+    post,
+    path = "/v1/loans/{id}/collateral",
+    params(("id" = Uuid, Path, description = "Loan id")),
+    request_body = CreateCollateralRequest,
+    responses(
+        (status = 200, body = CollateralResponse),
+        (status = 404, description = "Loan not found"),
+        (status = 422, description = "Non-positive valuation"),
+    ),
+    security(("bank8:lending:collateral:write" = [])),
+    tag = "lending",
+)]
+pub async fn create_collateral(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(req): Json<CreateCollateralRequest>,
+) -> Result<Json<CollateralResponse>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:lending:collateral:write"),
+    )
+    .await?;
+
+    if req.valuation <= Decimal::ZERO {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "valuation must be positive".into(),
+        ));
+    }
+
+    let mut tx = state.pool.begin().await.map_err(crate::errors::err_db)?;
+    set_tenant_context(&mut tx, a.env_id()).await;
+    let loan: Option<(String,)> = sqlx::query_as("SELECT denomination FROM loans WHERE id = $1 AND env_id = $2")
+        .bind(id)
+        .bind(a.env_id())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(crate::errors::err_db)?;
+    let Some((loan_denom,)) = loan else {
+        return Err((StatusCode::NOT_FOUND, "loan not found".into()));
+    };
+    let denomination = req.denomination.clone().unwrap_or(loan_denom);
+
+    let row = sqlx::query(&format!(
+        r#"INSERT INTO collateral
+             (env_id, loan_id, collateral_type, description, valuation, denomination, valued_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING {COLLATERAL_COLUMNS}"#
+    ))
+    .bind(a.env_id())
+    .bind(id)
+    .bind(req.collateral_type.trim())
+    .bind(req.description.as_deref())
+    .bind(req.valuation)
+    .bind(&denomination)
+    .bind(req.valued_at)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(crate::errors::err_db)?;
+    tx.commit().await.map_err(crate::errors::err_db)?;
+
+    Ok(Json(CollateralResponse {
+        id: row.get("id"),
+        loan_id: row.get("loan_id"),
+        collateral_type: row.get("collateral_type"),
+        description: row.get("description"),
+        valuation: row.get("valuation"),
+        denomination: row.get("denomination"),
+        valued_at: row.get("valued_at"),
+    }))
+}
+
+/// `GET /v1/loans/{id}/coverage` - security coverage vs outstanding.
+///
+/// Coverage is advisory per product (BUSINESS.md §3): a shortfall is
+/// reported, never silently allowed or silently blocked.
+#[utoipa::path(
+    get,
+    path = "/v1/loans/{id}/coverage",
+    params(("id" = Uuid, Path, description = "Loan id")),
+    responses(
+        (status = 200, body = CoverageResponse),
+        (status = 404, description = "Loan not found"),
+    ),
+    security(("bank8:lending:collateral:read" = [])),
+    tag = "lending",
+)]
+pub async fn get_coverage(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<CoverageResponse>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:lending:collateral:read"),
+    )
+    .await?;
+    let mut conn = state.pool.begin().await.map_err(crate::errors::err_db)?;
+    set_tenant_context(&mut conn, a.env_id()).await;
+
+    let exists: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM loans WHERE id = $1 AND env_id = $2")
+            .bind(id)
+            .bind(a.env_id())
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(crate::errors::err_db)?;
+    if exists.is_none() {
+        return Err((StatusCode::NOT_FOUND, "loan not found".into()));
+    }
+
+    let outstanding: Option<Decimal> = sqlx::query_scalar(
+        r#"SELECT COALESCE(SUM(p.principal_due - p.principal_paid), 0)
+             FROM loan_schedule_periods p
+             JOIN loan_schedules s ON s.id = p.schedule_id
+            WHERE s.env_id = $1 AND s.loan_id = $2 AND s.status = 'active'"#,
+    )
+    .bind(a.env_id())
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(crate::errors::err_db)?;
+    let outstanding = outstanding.unwrap_or(Decimal::ZERO).max(Decimal::ZERO);
+
+    let covered: Option<Decimal> = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(valuation), 0) FROM collateral WHERE env_id = $1 AND loan_id = $2",
+    )
+    .bind(a.env_id())
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(crate::errors::err_db)?;
+    let covered = covered.unwrap_or(Decimal::ZERO);
+
+    let shortfall = (outstanding - covered).max(Decimal::ZERO);
+    let covered_pct = if outstanding > Decimal::ZERO {
+        (covered / outstanding * Decimal::from(100)).round_dp(2)
+    } else {
+        Decimal::from(100)
+    };
+
+    Ok(Json(CoverageResponse {
+        loan_id: id,
+        outstanding,
+        covered,
+        shortfall,
+        covered_pct,
+    }))
+}
+
+// ── Floating-rate repricing (LND-9) ───────────────────────────────────────
+
+/// A recorded rate change.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RateChangeResponse {
+    pub id: Uuid,
+    pub loan_id: Uuid,
+    pub new_annual_rate: Decimal,
+    pub effective_date: chrono::NaiveDate,
+}
+
+/// Record a rate change.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CreateRateChangeRequest {
+    pub new_annual_rate: Decimal,
+    pub effective_date: chrono::NaiveDate,
+    /// Regenerate the remaining schedule at the new rate. When false the
+    /// change is recorded for audit only.
+    #[serde(default)]
+    pub reprice_schedule: bool,
+}
+
+/// `POST /v1/loans/{id}/rate-changes` - record a floating-rate change.
+///
+/// Recording is always additive. When `reprice_schedule` is set, the loan's
+/// remaining term is regenerated at the new rate as a NEW schedule revision -
+/// the previous revision stays readable, so the repricing is auditable.
+#[utoipa::path(
+    post,
+    path = "/v1/loans/{id}/rate-changes",
+    params(("id" = Uuid, Path, description = "Loan id")),
+    request_body = CreateRateChangeRequest,
+    responses(
+        (status = 200, body = RateChangeResponse),
+        (status = 404, description = "Loan not found"),
+        (status = 422, description = "Negative rate"),
+    ),
+    security(("bank8:lending:loans:write" = [])),
+    tag = "lending",
+)]
+pub async fn create_rate_change(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(req): Json<CreateRateChangeRequest>,
+) -> Result<Json<RateChangeResponse>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:lending:loans:write"),
+    )
+    .await?;
+
+    if req.new_annual_rate < Decimal::ZERO {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "new_annual_rate must be >= 0".into(),
+        ));
+    }
+
+    let mut tx = state.pool.begin().await.map_err(crate::errors::err_db)?;
+    set_tenant_context(&mut tx, a.env_id()).await;
+
+    let loan = sqlx::query(
+        r#"SELECT id, commitment, term_months, start_date, loan_product_version_id,
+                  schedule_revision
+             FROM loans WHERE id = $1 AND env_id = $2 FOR UPDATE"#,
+    )
+    .bind(id)
+    .bind(a.env_id())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(crate::errors::err_db)?
+    .ok_or((StatusCode::NOT_FOUND, "loan not found".into()))?;
+
+    let row = sqlx::query(
+        r#"INSERT INTO rate_changes (env_id, loan_id, new_annual_rate, effective_date)
+           VALUES ($1,$2,$3,$4)
+           RETURNING id, loan_id, new_annual_rate, effective_date"#,
+    )
+    .bind(a.env_id())
+    .bind(id)
+    .bind(req.new_annual_rate)
+    .bind(req.effective_date)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(crate::errors::err_db)?;
+
+    if req.reprice_schedule {
+        let version_id: Uuid = loan.get("loan_product_version_id");
+        let version = sqlx::query(
+            "SELECT amortization_method, interest_method, day_count
+               FROM loan_product_versions WHERE id = $1",
+        )
+        .bind(version_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(crate::errors::err_db)?;
+
+        // Supersede the current revision, then generate the next.
+        sqlx::query(
+            "UPDATE loan_schedules SET status = 'superseded'
+              WHERE env_id = $1 AND loan_id = $2 AND status = 'active'",
+        )
+        .bind(a.env_id())
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(crate::errors::err_db)?;
+
+        let next_revision: i32 = loan.get::<i32, _>("schedule_revision") + 1;
+        write_schedule_revision(
+            &mut tx,
+            &state,
+            a.env_id(),
+            id,
+            loan.get("commitment"),
+            loan.get("term_months"),
+            req.new_annual_rate,
+            req.effective_date,
+            &version.get::<String, _>("amortization_method"),
+            &version.get::<String, _>("interest_method"),
+            &version.get::<String, _>("day_count"),
+            next_revision,
+        )
+        .await?;
+
+        sqlx::query(
+            "UPDATE loans SET annual_rate = $3, schedule_revision = $4, updated_at = now()
+              WHERE id = $1 AND env_id = $2",
+        )
+        .bind(id)
+        .bind(a.env_id())
+        .bind(req.new_annual_rate)
+        .bind(next_revision)
+        .execute(&mut *tx)
+        .await
+        .map_err(crate::errors::err_db)?;
+    }
+
+    tx.commit().await.map_err(crate::errors::err_db)?;
+
+    emit_event(
+        &state,
+        a.env_id(),
+        "bank8:lending:loan:restructured",
+        serde_json::json!({
+            "loan_id": id,
+            "new_annual_rate": req.new_annual_rate.to_string(),
+            "repriced": req.reprice_schedule,
+        }),
+    )
+    .await;
+
+    Ok(Json(RateChangeResponse {
+        id: row.get("id"),
+        loan_id: row.get("loan_id"),
+        new_annual_rate: row.get("new_annual_rate"),
+        effective_date: row.get("effective_date"),
+    }))
+}

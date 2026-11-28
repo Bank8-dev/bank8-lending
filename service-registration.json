@@ -1,0 +1,25 @@
+{
+  "vertical": "bank8",
+  "services": [
+    {
+      "service_type": "bank8:lending",
+      "event_triggers": [
+        {
+          "event_type": "sentin8:cron:schedule:due",
+          "consumer_group": "bank8:lending:cycle",
+          "action": "run_cycle"
+        },
+        {
+          "event_type": "sentin8:sys:service:updated",
+          "consumer_group": "bank8:lending:envinit",
+          "action": "seed_loan_products"
+        }
+      ],
+      "telemetry_property": {
+        "slug": "lending",
+        "name": "Bank8:Lending Telemetry"
+      },
+      "exposure": "internal"
+    }
+  ]
+}

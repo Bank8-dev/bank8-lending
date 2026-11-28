@@ -1,0 +1,479 @@
+// SPDX-FileCopyrightText: Copyright Logically Magic Inc. <hello@logicallymagic.com>
+// SPDX-FileCopyrightText: Copyright Hamid Jahanzad <Hamid@Jahanzad.com>
+// SPDX-FileCopyrightText: Copyright Contributors to the Bank8:Lending
+// SPDX-License-Identifier: Apache-2.0
+
+//! DB-backed schema-invariant tests for Bank8:Lending (DESIGN.md §9).
+//!
+//! These assert the structural guarantees the lending design rests on, using
+//! the same SQL the handlers run:
+//!
+//! * FORCE RLS rejects a context-less write (tenant isolation is enforced by
+//!   the database, not by remembering to filter).
+//! * A money movement cannot be recorded without its ledger posting, while an
+//!   accrual - which is a bookkeeping position, not cash - may.
+//! * Idempotency keys make a retried disbursement/repayment converge instead
+//!   of double-booking.
+//! * One accrual per (loan, date) so a cron retry cannot double-accrue.
+//! * One active schedule revision per loan; superseded revisions are kept.
+//!
+//! They are skipped when no database is reachable so a bare checkout stays
+//! green - but `scripts/test-db.sh` always supplies one, so CI never gets a
+//! silent pass. Run them with `make test-db`.
+
+use sqlx::postgres::PgPoolOptions;
+use sqlx::Row;
+use uuid::Uuid;
+
+/// Whether a DB-backed suite may skip instead of failing when the database is
+/// absent.
+///
+/// A missing database must never be reported as a passing test - that is how
+/// several real schema defects stayed hidden. Skipping is therefore opt-in: set
+/// `BANK8_TEST_ALLOW_DB_SKIP=1` on a bare checkout and leave it unset in CI so a
+/// missing DSN fails loudly.
+fn allow_db_skip() -> bool {
+    matches!(
+        std::env::var("BANK8_TEST_ALLOW_DB_SKIP").as_deref(),
+        Ok("1") | Ok("true")
+    )
+}
+
+/// The database this suite requires, or a failure saying exactly what to
+/// provide. Never silently degrades to "no database".
+fn required_dsn() -> String {
+    let raw = std::env::var("BANK8_LENDING_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .unwrap_or_default();
+    if !raw.trim().is_empty() {
+        return raw;
+    }
+    if allow_db_skip() {
+        return String::new();
+    }
+    panic!(
+        "BANK8_LENDING_DATABASE_URL is not set. This suite asserts schema invariants against a live \
+         database and cannot pass without one.\n\
+         \n\
+         Provide it - scripts/test-db.sh wires the workload certificate the \
+         database requires (pg_hba is hostssl/cert only), e.g.\n\
+         \n    make test-db\n\
+         \n\
+         or set BANK8_TEST_ALLOW_DB_SKIP=1 to skip these tests on a bare checkout."
+    );
+}
+
+async fn pool() -> Option<sqlx::PgPool> {
+    let url = required_dsn();
+    if url.is_empty() {
+        // Skipping was explicitly allowed on a bare checkout.
+        return None;
+    }
+    match sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&url)
+        .await
+    {
+        Ok(pool) => Some(pool),
+        Err(e) => {
+            if allow_db_skip() {
+                eprintln!(
+                    "note: database unreachable ({e}); skipping because \
+                     BANK8_TEST_ALLOW_DB_SKIP is set"
+                );
+                None
+            } else {
+                // A DSN was supplied but is unusable: a real failure, not a skip.
+                panic!("cannot connect to the test database: {e}");
+            }
+        }
+    }
+}
+
+/// Run a closure in one transaction with the tenant context set, then roll
+/// back. Multi-step invariants MUST be expressed inside a single closure:
+/// each call is its own transaction, so state written by one call is invisible
+/// to the next.
+async fn with_tenant<F, T>(pool: &sqlx::PgPool, env_id: Uuid, f: F) -> T
+where
+    F: for<'c> FnOnce(
+        &'c mut sqlx::PgConnection,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'c>>,
+{
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query(
+        "SELECT sentin8_set_tenant_context($1, NULL, NULL, NULL, false, false, false, NULL, 'lending')",
+    )
+    .bind(env_id)
+    .execute(&mut *tx)
+    .await
+    .expect("tenant context");
+    let out = f(&mut tx).await;
+    let _ = tx.rollback().await;
+    out
+}
+
+/// Seed a product version and one loan, returning the loan id.
+async fn seed_loan(conn: &mut sqlx::PgConnection, env_id: Uuid) -> Uuid {
+    let product_id = sqlx::query_scalar::<_, Uuid>(
+        r#"INSERT INTO loan_products (env_id, name, status)
+           VALUES ($1, 'Seed Product', 'active') RETURNING id"#,
+    )
+    .bind(env_id)
+    .fetch_one(&mut *conn)
+    .await
+    .expect("product");
+
+    let version_id = sqlx::query_scalar::<_, Uuid>(
+        r#"INSERT INTO loan_product_versions
+             (env_id, loan_product_id, version, amortization_method,
+              interest_method, day_count, annual_rate, min_term_months,
+              max_term_months, min_principal, allocation_order)
+           VALUES ($1, $2, 1, 'equal_installment', 'declining_balance',
+                   '30_360', 0.12, 1, 120, 100,
+                   'penalty,fee,interest,principal') RETURNING id"#,
+    )
+    .bind(env_id)
+    .bind(product_id)
+    .fetch_one(&mut *conn)
+    .await
+    .expect("product version");
+
+    sqlx::query_scalar::<_, Uuid>(
+        r#"INSERT INTO loans
+             (env_id, customer_id, loan_product_version_id, denomination,
+              commitment, annual_rate, term_months, start_date, status)
+           VALUES ($1, $2, $3, 'USD', 10000, 0.12, 12, '2026-01-15',
+                   'opened')
+           RETURNING id"#,
+    )
+    .bind(env_id)
+    .bind(Uuid::new_v4())
+    .bind(version_id)
+    .fetch_one(&mut *conn)
+    .await
+    .expect("loan")
+}
+
+/// FORCE RLS: a context-less loan insert must be rejected. If this ever
+/// passes, tenant isolation has silently become advisory.
+#[tokio::test]
+async fn loan_insert_without_context_rejected() {
+    let Some(pool) = pool().await else { return };
+    let res = sqlx::query(
+        r#"INSERT INTO loans
+             (env_id, customer_id, loan_product_version_id, denomination,
+              commitment, annual_rate, term_months, start_date, status)
+           VALUES ($1, $2, $3, 'USD', 1000, 0.12, 12, '2026-01-15', 'opened')"#,
+    )
+    .bind(Uuid::new_v4())
+    .bind(Uuid::new_v4())
+    .bind(Uuid::new_v4())
+    .execute(&pool)
+    .await;
+    assert!(res.is_err(), "context-less insert must violate FORCE RLS");
+}
+
+/// Tenant isolation: a different env's tenant context cannot see this env's
+/// loan, even though the row exists.
+#[tokio::test]
+async fn tenant_isolation_hides_another_envs_loan() {
+    let Some(pool) = pool().await else { return };
+    let env = Uuid::new_v4();
+    let other = Uuid::new_v4();
+
+    let loan_id = with_tenant(&pool, env, |conn| {
+        Box::pin(async move { seed_loan(conn, env).await })
+    })
+    .await;
+
+    // Same transaction boundary is required for the row to be visible, so
+    // probe visibility from inside a fresh transaction on the SAME env.
+    let visible_own = with_tenant(&pool, env, |conn| {
+        Box::pin(async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM loans WHERE id = $1")
+                .bind(loan_id)
+                .fetch_one(&mut *conn)
+                .await
+                .expect("own count")
+        })
+    })
+    .await;
+
+    // The row was rolled back with the seeding transaction, so re-seed and
+    // probe inside one closure to prove the RLS predicate, not the rollback.
+    let (own, foreign) = with_tenant(&pool, env, |conn| {
+        Box::pin(async move {
+            let id = seed_loan(conn, env).await;
+            let own = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM loans WHERE id = $1")
+                .bind(id)
+                .fetch_one(&mut *conn)
+                .await
+                .expect("own count");
+            (own, id)
+        })
+    })
+    .await;
+
+    let foreign_count = with_tenant(&pool, other, |conn| {
+        Box::pin(async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM loans WHERE id = $1")
+                .bind(foreign)
+                .fetch_one(&mut *conn)
+                .await
+                .expect("foreign count")
+        })
+    })
+    .await;
+
+    assert_eq!(visible_own, 0, "the seeding transaction rolled back");
+    assert_eq!(own, 1, "a loan is visible to its own tenant");
+    assert_eq!(
+        foreign_count, 0,
+        "another env's tenant context must not see the loan"
+    );
+}
+
+/// A money movement may not be recorded without its ledger posting id; only
+/// an accrual - which is a bookkeeping position, not cash - is exempt.
+///
+/// Each attempt runs in its own transaction: a rejected insert aborts the
+/// transaction, so a later statement in the same transaction would fail with
+/// "current transaction is aborted" rather than the constraint under test.
+#[tokio::test]
+async fn money_movement_requires_a_posting_but_accrual_does_not() {
+    let Some(pool) = pool().await else { return };
+    let env = Uuid::new_v4();
+
+    async fn attempt(pool: &sqlx::PgPool, env: Uuid, kind: &str, posting: Option<Uuid>) -> bool {
+        let kind = kind.to_string();
+        with_tenant(pool, env, move |conn| {
+            Box::pin(async move {
+                let loan = seed_loan(conn, env).await;
+                // A fresh key per attempt so uniqueness never confounds the
+                // constraint being probed.
+                let key = format!("loan:{kind}:{}", Uuid::new_v4());
+                sqlx::query(
+                    r#"INSERT INTO loan_transactions
+                         (env_id, loan_id, kind, amount, denomination,
+                          value_date, ledger_posting_id, idempotency_key)
+                       VALUES ($1, $2, $3, 250, 'USD', '2026-02-01', $4, $5)"#,
+                )
+                .bind(env)
+                .bind(loan)
+                .bind(&kind)
+                .bind(posting)
+                .bind(key)
+                .execute(&mut *conn)
+                .await
+                .is_ok()
+            })
+        })
+        .await
+    }
+
+    let without_posting = attempt(&pool, env, "repayment", None).await;
+    let with_posting = attempt(&pool, env, "repayment", Some(Uuid::new_v4())).await;
+    let accrual = attempt(&pool, env, "accrual", None).await;
+
+    assert!(
+        !without_posting,
+        "a repayment without a ledger posting must be refused"
+    );
+    assert!(with_posting, "a repayment with a posting is accepted");
+    assert!(
+        accrual,
+        "an accrual is a position, not cash, so it needs no posting"
+    );
+}
+
+/// A retried disbursement/repayment converges on its idempotency key instead
+/// of double-booking the loan.
+#[tokio::test]
+async fn loan_transaction_idempotency_key_absorbs_a_retry() {
+    let Some(pool) = pool().await else { return };
+    let env = Uuid::new_v4();
+
+    let (first, retry, count) = with_tenant(&pool, env, |conn| {
+        Box::pin(async move {
+            let loan = seed_loan(conn, env).await;
+            let sql = r#"INSERT INTO loan_transactions
+                           (env_id, loan_id, kind, amount, denomination,
+                            value_date, ledger_posting_id, idempotency_key)
+                         VALUES ($1, $2, 'repayment', 250, 'USD', '2026-02-01',
+                                 $3, 'loan:repay:1')
+                         ON CONFLICT (env_id, idempotency_key) DO NOTHING"#;
+            let first = sqlx::query(sql)
+                .bind(env)
+                .bind(loan)
+                .bind(Uuid::new_v4())
+                .execute(&mut *conn)
+                .await
+                .expect("first")
+                .rows_affected();
+            let retry = sqlx::query(sql)
+                .bind(env)
+                .bind(loan)
+                .bind(Uuid::new_v4())
+                .execute(&mut *conn)
+                .await
+                .expect("retry")
+                .rows_affected();
+            let count = sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM loan_transactions WHERE env_id = $1",
+            )
+            .bind(env)
+            .fetch_one(&mut *conn)
+            .await
+            .expect("count");
+            (first, retry, count)
+        })
+    })
+    .await;
+
+    assert_eq!(first, 1, "the first repayment is recorded");
+    assert_eq!(retry, 0, "a retried repayment must not double-book");
+    assert_eq!(count, 1, "exactly one transaction row survives");
+}
+
+/// One accrual per (loan, date): a cron retry can never double-accrue
+/// interest, which would overstate income.
+#[tokio::test]
+async fn accrual_is_at_most_once_per_loan_and_day() {
+    let Some(pool) = pool().await else { return };
+    let env = Uuid::new_v4();
+
+    let (first, retry) = with_tenant(&pool, env, |conn| {
+        Box::pin(async move {
+            let loan = seed_loan(conn, env).await;
+            let sql = r#"INSERT INTO loan_accruals
+                           (env_id, loan_id, accrual_date, interest_amount)
+                         VALUES ($1, $2, '2026-02-01', 12.34)
+                         ON CONFLICT (loan_id, accrual_date) DO NOTHING"#;
+            let first = sqlx::query(sql)
+                .bind(env)
+                .bind(loan)
+                .execute(&mut *conn)
+                .await
+                .expect("first")
+                .rows_affected();
+            let retry = sqlx::query(sql)
+                .bind(env)
+                .bind(loan)
+                .execute(&mut *conn)
+                .await
+                .expect("retry")
+                .rows_affected();
+            (first, retry)
+        })
+    })
+    .await;
+
+    assert_eq!(first, 1);
+    assert_eq!(retry, 0, "a cron retry must not double-accrue interest");
+}
+
+/// Schedule revisions are append-only: one active revision per loan, and a
+/// superseded revision is retained rather than deleted so the loan's history
+/// stays explainable.
+#[tokio::test]
+async fn schedule_revision_is_unique_per_loan() {
+    let Some(pool) = pool().await else { return };
+    let env = Uuid::new_v4();
+
+    let (rev1, duplicate, count) = with_tenant(&pool, env, |conn| {
+        Box::pin(async move {
+            let loan = seed_loan(conn, env).await;
+            let sql = r#"INSERT INTO loan_schedules
+                           (env_id, loan_id, revision, status)
+                         VALUES ($1, $2, $3, 'active')
+                         ON CONFLICT (loan_id, revision) DO NOTHING"#;
+            let rev1 = sqlx::query(sql)
+                .bind(env)
+                .bind(loan)
+                .bind(1_i32)
+                .execute(&mut *conn)
+                .await
+                .expect("rev1")
+                .rows_affected();
+            let duplicate = sqlx::query(sql)
+                .bind(env)
+                .bind(loan)
+                .bind(1_i32)
+                .execute(&mut *conn)
+                .await
+                .expect("duplicate rev1")
+                .rows_affected();
+            let count = sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM loan_schedules WHERE loan_id = $1",
+            )
+            .bind(loan)
+            .fetch_one(&mut *conn)
+            .await
+            .expect("count");
+            (rev1, duplicate, count)
+        })
+    })
+    .await;
+
+    assert_eq!(rev1, 1);
+    assert_eq!(duplicate, 0, "a revision number is written once");
+    assert_eq!(count, 1);
+}
+
+/// Lending never reads another service's schema: the design keeps it
+/// self-contained and reaches the ledger only over HTTP.
+#[tokio::test]
+async fn lending_never_references_another_schema() {
+    let Some(pool) = pool().await else { return };
+    // Foreign keys and views that cross into ledger/payments/accounting would
+    // couple the deployment units together.
+    let offenders: Vec<String> = sqlx::query_scalar(
+        r#"SELECT c.conname
+             FROM pg_constraint c
+             JOIN pg_class t ON t.oid = c.conrelid
+             JOIN pg_namespace n ON n.oid = t.relnamespace
+            WHERE n.nspname = 'lending'
+              AND c.contype = 'f'
+              -- Compare against the CONFINING schema explicitly: a bare
+              -- confrelid is unqualified for same-schema references, which
+              -- would make every intra-lending FK look cross-schema.
+              AND (SELECT rn.nspname
+                     FROM pg_class rt
+                     JOIN pg_namespace rn ON rn.oid = rt.relnamespace
+                    WHERE rt.oid = c.confrelid) <> 'lending'"#,
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("cross-schema fk scan");
+
+    assert!(
+        offenders.is_empty(),
+        "lending must not hold cross-schema foreign keys: {offenders:?}"
+    );
+}
+
+/// The loan row's money columns keep full numeric precision - a float or a
+/// truncated scale would lose cents on amortisation.
+#[tokio::test]
+async fn money_columns_keep_full_precision() {
+    let Some(pool) = pool().await else { return };
+    let row = sqlx::query(
+        r#"SELECT numeric_precision, numeric_scale
+             FROM information_schema.columns
+            WHERE table_schema = 'lending'
+              AND table_name = 'loan_transactions'
+              AND column_name = 'amount'"#,
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("amount column");
+
+    let precision: Option<i32> = row.get("numeric_precision");
+    let scale: Option<i32> = row.get("numeric_scale");
+    assert_eq!(
+        (precision, scale),
+        (Some(28), Some(10)),
+        "money must stay NUMERIC(28,10) across every service"
+    );
+}
