@@ -309,7 +309,10 @@ async fn a_disbursement_moves_money_between_two_distinct_accounts() {
 
     let dda = Uuid::new_v4();
     let loan = Uuid::new_v4();
-    for (id, ptype, tside) in [(dda, "current_account", "LIABILITY"), (loan, "loan", "ASSET")] {
+    for (id, ptype, tside) in [
+        (dda, "current_account", "LIABILITY"),
+        (loan, "loan", "ASSET"),
+    ] {
         sqlx::query(
             r#"INSERT INTO ledger.accounts
                  (id, env_id, product_id, product_type, nickname, status, denomination, account_type, tside)
@@ -349,7 +352,10 @@ fn the_instruction_types_lending_uses_are_debit_direction() {
     fn debits_source(instruction_type: &str) -> bool {
         matches!(
             instruction_type.to_ascii_uppercase().as_str(),
-            "WITHDRAWAL" | "FEE_APPLICATION" | "TRANSFER_OUT" | "REVERSAL_DEBIT"
+            "WITHDRAWAL"
+                | "FEE_APPLICATION"
+                | "TRANSFER_OUT"
+                | "REVERSAL_DEBIT"
                 | "ADJUSTMENT_DEBIT"
         )
     }

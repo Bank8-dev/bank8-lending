@@ -275,9 +275,7 @@ pub fn generate_schedule(input: &ScheduleInput) -> Result<GeneratedSchedule, Sch
         // Interest for this period, on the balance BEFORE this installment.
         let interest_due = match input.interest_method {
             InterestMethod::Flat => flat_interest_per_period,
-            InterestMethod::DecliningBalance => {
-                round_to(balance * monthly_rate, rounding)
-            }
+            InterestMethod::DecliningBalance => round_to(balance * monthly_rate, rounding),
         };
 
         // Principal for this period. The final period always takes the
@@ -366,7 +364,11 @@ pub fn add_months_clamped(base: NaiveDate, months: i32) -> NaiveDate {
 }
 
 fn last_day_of_month(year: i32, month: u32) -> u32 {
-    let (ny, nm) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
+    let (ny, nm) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
     match NaiveDate::from_ymd_opt(ny, nm, 1) {
         Some(next) => next.pred_opt().map(|d| d.day()).unwrap_or(28),
         None => 28,
@@ -714,7 +716,10 @@ mod tests {
         let a = allocate_payment(&out, dec("40.00"), &default_order());
         assert_eq!(a.penalty, dec("5.00"));
         assert_eq!(a.fee, dec("10.00"));
-        assert_eq!(a.interest, dec("25.00").min(dec("20.00") + dec("5.00")) - dec("5.00"));
+        assert_eq!(
+            a.interest,
+            dec("25.00").min(dec("20.00") + dec("5.00")) - dec("5.00")
+        );
         assert_eq!(a.total_applied(), dec("40.00"));
     }
 
@@ -726,7 +731,11 @@ mod tests {
             interest: dec("20.00"),
             principal: dec("100.00"),
         };
-        let a = allocate_payment(&out, dec("50.00"), &parse_allocation_order("principal,interest"));
+        let a = allocate_payment(
+            &out,
+            dec("50.00"),
+            &parse_allocation_order("principal,interest"),
+        );
         assert_eq!(a.principal, dec("50.00"));
         assert_eq!(a.interest, Decimal::ZERO);
     }
@@ -777,25 +786,33 @@ mod tests {
     fn daily_accrual_honours_the_day_count() {
         let principal = dec("10000.00");
         let rate = dec("0.36"); // 36% so the arithmetic is obvious
-        // 30/360: 36%/360 = 0.1% per day = 10.00
+                                // 30/360: 36%/360 = 0.1% per day = 10.00
         assert_eq!(
             accrual_for_day(principal, rate, DayCount::ThirtyThreeSixty, 2),
             dec("10.00")
         );
         // actual/365 accrues slightly less.
-        assert!(
-            accrual_for_day(principal, rate, DayCount::ActualThreeSixtyFive, 2) < dec("10.00")
-        );
+        assert!(accrual_for_day(principal, rate, DayCount::ActualThreeSixtyFive, 2) < dec("10.00"));
     }
 
     #[test]
     fn accrual_is_zero_without_principal_or_rate() {
         assert_eq!(
-            accrual_for_day(Decimal::ZERO, dec("0.05"), DayCount::ActualThreeSixtyFive, 2),
+            accrual_for_day(
+                Decimal::ZERO,
+                dec("0.05"),
+                DayCount::ActualThreeSixtyFive,
+                2
+            ),
             Decimal::ZERO
         );
         assert_eq!(
-            accrual_for_day(dec("100.00"), Decimal::ZERO, DayCount::ActualThreeSixtyFive, 2),
+            accrual_for_day(
+                dec("100.00"),
+                Decimal::ZERO,
+                DayCount::ActualThreeSixtyFive,
+                2
+            ),
             Decimal::ZERO
         );
     }

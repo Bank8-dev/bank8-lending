@@ -119,7 +119,8 @@ fn every_period_is_internally_consistent() {
             for period in &schedule.periods {
                 let sum = period.principal_due + period.interest_due + period.fee_due;
                 assert_eq!(
-                    period.total_due(), sum,
+                    period.total_due(),
+                    sum,
                     "total_due must equal its components (period {})",
                     period.period_no
                 );
@@ -352,7 +353,9 @@ fn allocation_never_exceeds_the_payment_or_the_debt() {
             "cannot allocate {allocated} out of a {amount} payment"
         );
         assert!(
-            a.penalty <= o.penalty && a.fee <= o.fee && a.interest <= o.interest
+            a.penalty <= o.penalty
+                && a.fee <= o.fee
+                && a.interest <= o.interest
                 && a.principal <= o.principal,
             "no bucket may be over-filled by amount {amount}"
         );
@@ -519,7 +522,10 @@ fn grace_days_delay_the_delinquency_clock() {
     let strict = compute_arrears(&unpaid, probe, 0);
     let lenient = compute_arrears(&unpaid, probe, 5);
 
-    assert!(strict.amount > Decimal::ZERO, "overdue with no grace period");
+    assert!(
+        strict.amount > Decimal::ZERO,
+        "overdue with no grace period"
+    );
     assert_eq!(
         lenient.amount,
         Decimal::ZERO,

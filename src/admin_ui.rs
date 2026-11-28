@@ -203,12 +203,13 @@ pub async fn admin_overview(
     let mut conn = state.pool.begin().await.map_err(crate::errors::err_db)?;
     set_tenant_context(&mut conn, a.env_id()).await;
 
-    let loan_products: i64 = sqlx::query("SELECT count(*) AS n FROM loan_products WHERE env_id = $1")
-        .bind(a.env_id())
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(crate::errors::err_db)?
-        .get("n");
+    let loan_products: i64 =
+        sqlx::query("SELECT count(*) AS n FROM loan_products WHERE env_id = $1")
+            .bind(a.env_id())
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(crate::errors::err_db)?
+            .get("n");
     let pending_applications: i64 = sqlx::query(
         "SELECT count(*) AS n FROM loan_applications WHERE env_id = $1 AND status = 'submitted'",
     )

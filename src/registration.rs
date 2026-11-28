@@ -68,21 +68,63 @@ const M2M_GRANTS: &[M2mGrant] = &[
 ];
 
 const ADMIN_SCOPES: &[AdminScope] = &[
-    AdminScope::Typed { role: "bank8:lending:admin", scope: "bank8:lending:products:read" },
-    AdminScope::Typed { role: "bank8:lending:admin", scope: "bank8:lending:products:write" },
-    AdminScope::Typed { role: "bank8:lending:admin", scope: "bank8:lending:schedules:read" },
-    AdminScope::Typed { role: "bank8:lending:admin", scope: "bank8:lending:schedules:write" },
-    AdminScope::Typed { role: "bank8:lending:admin", scope: "bank8:lending:applications:read" },
-    AdminScope::Typed { role: "bank8:lending:admin", scope: "bank8:lending:applications:write" },
-    AdminScope::Typed { role: "bank8:lending:admin", scope: "bank8:lending:loans:read" },
-    AdminScope::Typed { role: "bank8:lending:admin", scope: "bank8:lending:loans:write" },
-    AdminScope::Typed { role: "bank8:lending:admin", scope: "bank8:lending:collections:read" },
-    AdminScope::Typed { role: "bank8:lending:admin", scope: "bank8:lending:collections:write" },
-    AdminScope::Typed { role: "bank8:lending:admin", scope: "bank8:lending:collateral:read" },
-    AdminScope::Typed { role: "bank8:lending:admin", scope: "bank8:lending:collateral:write" },
+    AdminScope::Typed {
+        role: "bank8:lending:admin",
+        scope: "bank8:lending:products:read",
+    },
+    AdminScope::Typed {
+        role: "bank8:lending:admin",
+        scope: "bank8:lending:products:write",
+    },
+    AdminScope::Typed {
+        role: "bank8:lending:admin",
+        scope: "bank8:lending:schedules:read",
+    },
+    AdminScope::Typed {
+        role: "bank8:lending:admin",
+        scope: "bank8:lending:schedules:write",
+    },
+    AdminScope::Typed {
+        role: "bank8:lending:admin",
+        scope: "bank8:lending:applications:read",
+    },
+    AdminScope::Typed {
+        role: "bank8:lending:admin",
+        scope: "bank8:lending:applications:write",
+    },
+    AdminScope::Typed {
+        role: "bank8:lending:admin",
+        scope: "bank8:lending:loans:read",
+    },
+    AdminScope::Typed {
+        role: "bank8:lending:admin",
+        scope: "bank8:lending:loans:write",
+    },
+    AdminScope::Typed {
+        role: "bank8:lending:admin",
+        scope: "bank8:lending:collections:read",
+    },
+    AdminScope::Typed {
+        role: "bank8:lending:admin",
+        scope: "bank8:lending:collections:write",
+    },
+    AdminScope::Typed {
+        role: "bank8:lending:admin",
+        scope: "bank8:lending:collateral:read",
+    },
+    AdminScope::Typed {
+        role: "bank8:lending:admin",
+        scope: "bank8:lending:collateral:write",
+    },
     // Policy-admin surface (policy design §3.6).
-    AdminScope::Typed { role: "bank8:lending:admin", scope: "bank8:lending:policy:read" },
-    AdminScope::Typed { role: "bank8:lending:admin", scope: "bank8:lending:policy:write" },
+    AdminScope::Typed {
+        role: "bank8:lending:admin",
+        scope: "bank8:lending:policy:read",
+    },
+    AdminScope::Typed {
+        role: "bank8:lending:admin",
+        scope: "bank8:lending:policy:write",
+    },
 ];
 
 const ERROR_CODES: &[ErrorCode] = &[

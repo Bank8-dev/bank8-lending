@@ -159,8 +159,7 @@ pub struct CreateLoanProductVersionRequest {
 
 // ── Products ──────────────────────────────────────────────────────────────
 
-const PRODUCT_COLUMNS: &str =
-    "id, name, ledger_product_id, status, description";
+const PRODUCT_COLUMNS: &str = "id, name, ledger_product_id, status, description";
 
 fn row_to_product(row: &sqlx::postgres::PgRow) -> LoanProductResponse {
     LoanProductResponse {
@@ -297,20 +296,22 @@ pub async fn create_loan_product_version(
     .await?;
 
     // Vocabulary validation up front - a bad method must never persist.
-    let method = AmortizationMethod::from_str(req.amortization_method.trim())
-        .ok_or((
-            StatusCode::UNPROCESSABLE_ENTITY,
-            format!(
-                "amortization_method must be equal_installment|equal_principal, got {}",
-                req.amortization_method
-            ),
-        ))?;
-    let interest_method =
-        InterestMethod::from_str(req.interest_method.as_deref().unwrap_or("declining_balance"))
-            .ok_or((
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "interest_method must be declining_balance|flat".to_string(),
-            ))?;
+    let method = AmortizationMethod::from_str(req.amortization_method.trim()).ok_or((
+        StatusCode::UNPROCESSABLE_ENTITY,
+        format!(
+            "amortization_method must be equal_installment|equal_principal, got {}",
+            req.amortization_method
+        ),
+    ))?;
+    let interest_method = InterestMethod::from_str(
+        req.interest_method
+            .as_deref()
+            .unwrap_or("declining_balance"),
+    )
+    .ok_or((
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "interest_method must be declining_balance|flat".to_string(),
+    ))?;
     let day_count =
         DayCount::from_str(req.day_count.as_deref().unwrap_or("actual_365")).ok_or((
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -508,7 +509,10 @@ pub async fn preview_schedule(
     .fetch_optional(&mut *conn)
     .await
     .map_err(crate::errors::err_db)?
-    .ok_or((StatusCode::NOT_FOUND, "loan product version not found".into()))?;
+    .ok_or((
+        StatusCode::NOT_FOUND,
+        "loan product version not found".into(),
+    ))?;
 
     // Enforce the product's own bounds - a preview must never succeed for a
     // loan the product would refuse.
@@ -517,7 +521,10 @@ pub async fn preview_schedule(
     if req.term_months < min_term || req.term_months > max_term {
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
-            format!("term_months {} outside product bounds {min_term}..={max_term}", req.term_months),
+            format!(
+                "term_months {} outside product bounds {min_term}..={max_term}",
+                req.term_months
+            ),
         ));
     }
     let min_principal: Decimal = row.get("min_principal");
@@ -525,7 +532,10 @@ pub async fn preview_schedule(
     if req.principal < min_principal {
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
-            format!("principal {} below product minimum {min_principal}", req.principal),
+            format!(
+                "principal {} below product minimum {min_principal}",
+                req.principal
+            ),
         ));
     }
     if let Some(max) = max_principal {
@@ -547,11 +557,10 @@ pub async fn preview_schedule(
             StatusCode::INTERNAL_SERVER_ERROR,
             "stored interest_method is not recognised".to_string(),
         ))?;
-    let day_count =
-        DayCount::from_str(row.get::<String, _>("day_count").as_str()).ok_or((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "stored day_count is not recognised".to_string(),
-        ))?;
+    let day_count = DayCount::from_str(row.get::<String, _>("day_count").as_str()).ok_or((
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "stored day_count is not recognised".to_string(),
+    ))?;
 
     let input = ScheduleInput {
         principal: req.principal,
@@ -1396,7 +1405,10 @@ pub async fn disburse_loan(
     if req.amount > remaining {
         return Err((
             StatusCode::CONFLICT,
-            format!("amount {} exceeds remaining commitment {remaining}", req.amount),
+            format!(
+                "amount {} exceeds remaining commitment {remaining}",
+                req.amount
+            ),
         ));
     }
     let denomination: String = loan.get("denomination");
@@ -1559,14 +1571,13 @@ pub async fn repay_loan(
     };
     let denomination: String = loan.get("denomination");
     let version_id: Uuid = loan.get("loan_product_version_id");
-    let allocation_order: String = sqlx::query_scalar(
-        "SELECT allocation_order FROM loan_product_versions WHERE id = $1",
-    )
-    .bind(version_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(crate::errors::err_db)?
-    .unwrap_or_else(|| "penalty,fee,interest,principal".to_string());
+    let allocation_order: String =
+        sqlx::query_scalar("SELECT allocation_order FROM loan_product_versions WHERE id = $1")
+            .bind(version_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(crate::errors::err_db)?
+            .unwrap_or_else(|| "penalty,fee,interest,principal".to_string());
 
     // Outstanding per bucket from the active schedule.
     let periods = sqlx::query(
@@ -1599,7 +1610,10 @@ pub async fn repay_loan(
     let order = domain::parse_allocation_order(&allocation_order);
     let allocation = domain::allocate_payment(&outstanding, req.amount, &order);
 
-    let reference = req.reference.clone().unwrap_or_else(|| format!("repay-{id}"));
+    let reference = req
+        .reference
+        .clone()
+        .unwrap_or_else(|| format!("repay-{id}"));
     let idem = format!("loan:{id}:repayment:{reference}");
 
     let posting_id = post_to_ledger(
@@ -1784,12 +1798,12 @@ async fn post_to_ledger(
         "{}/v1/postings",
         state.config.sentin8_ledger_url.trim_end_matches('/')
     );
-    let resp = http.post(&url).json(&body).send().await.map_err(|e| {
-        (
-            StatusCode::BAD_GATEWAY,
-            format!("ledger reachable? {e}"),
-        )
-    })?;
+    let resp = http
+        .post(&url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("ledger reachable? {e}")))?;
 
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
@@ -1953,11 +1967,8 @@ pub async fn get_loan_arrears(
         })
         .collect();
 
-    let arrears = domain::compute_arrears(
-        &periods,
-        chrono::Utc::now().date_naive(),
-        grace_days as i64,
-    );
+    let arrears =
+        domain::compute_arrears(&periods, chrono::Utc::now().date_naive(), grace_days as i64);
 
     Ok(Json(ArrearsResponse {
         loan_id: id,
@@ -2048,10 +2059,7 @@ pub async fn write_off_loan(
 
     let status: String = loan.get("status");
     if status == "written_off" || status == "closed" {
-        return Err((
-            StatusCode::CONFLICT,
-            format!("loan is already '{status}'"),
-        ));
+        return Err((StatusCode::CONFLICT, format!("loan is already '{status}'")));
     }
     let loan_account: Option<Uuid> = loan.get("ledger_account_id");
     let Some(loan_account) = loan_account else {
@@ -2144,12 +2152,14 @@ pub async fn write_off_loan(
     .await
     .map_err(crate::errors::err_db)?;
 
-    sqlx::query("UPDATE loans SET status = 'written_off', updated_at = now() WHERE id = $1 AND env_id = $2")
-        .bind(id)
-        .bind(a.env_id())
-        .execute(&mut *tx)
-        .await
-        .map_err(crate::errors::err_db)?;
+    sqlx::query(
+        "UPDATE loans SET status = 'written_off', updated_at = now() WHERE id = $1 AND env_id = $2",
+    )
+    .bind(id)
+    .bind(a.env_id())
+    .execute(&mut *tx)
+    .await
+    .map_err(crate::errors::err_db)?;
 
     // A written-off loan has nothing in arrears.
     sqlx::query(
@@ -2316,12 +2326,13 @@ pub async fn create_collateral(
 
     let mut tx = state.pool.begin().await.map_err(crate::errors::err_db)?;
     set_tenant_context(&mut tx, a.env_id()).await;
-    let loan: Option<(String,)> = sqlx::query_as("SELECT denomination FROM loans WHERE id = $1 AND env_id = $2")
-        .bind(id)
-        .bind(a.env_id())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(crate::errors::err_db)?;
+    let loan: Option<(String,)> =
+        sqlx::query_as("SELECT denomination FROM loans WHERE id = $1 AND env_id = $2")
+            .bind(id)
+            .bind(a.env_id())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(crate::errors::err_db)?;
     let Some((loan_denom,)) = loan else {
         return Err((StatusCode::NOT_FOUND, "loan not found".into()));
     };

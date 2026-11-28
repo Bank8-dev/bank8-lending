@@ -113,7 +113,10 @@ pub fn routes(router: axum::Router<AppState>, state: AppState) -> axum::Router<A
         )
         .route("/v1/loans/{id}/coverage", get(handlers::get_coverage))
         // ── Floating-rate repricing ────────────────────────────────────
-        .route("/v1/loans/{id}/rate-changes", post(handlers::create_rate_change))
+        .route(
+            "/v1/loans/{id}/rate-changes",
+            post(handlers::create_rate_change),
+        )
         // ── Collections ────────────────────────────────────────────────
         .route("/v1/collections/queue", get(handlers::collections_queue))
         // ── Admin UI (RFW) + policy admin (§3.6) ───────────────────────
