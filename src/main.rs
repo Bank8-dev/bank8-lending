@@ -14,6 +14,10 @@ mod admin_ui;
 mod auth;
 #[allow(dead_code)]
 mod config;
+// `domain` is a library: lib.rs exposes it whole and the tests exercise every
+// function, but this binary reaches only the slice its request handlers serve.
+// CI denies warnings, so the remainder would fail the blocking build gate.
+#[allow(dead_code)]
 mod domain;
 #[allow(dead_code)]
 mod errors;
