@@ -84,7 +84,7 @@ use crate::handlers;
     tags(
         (name = "policy", description = "Shield policy administration (shared surface)"),
         (name = "lending", description = "Bank8:Lending - loan products, versioned amortization templates, origination, disbursement, repayment, accrual, delinquency, restructure and write-off"),
-        (name = "admin-ui", description = "RFW admin pages"),
+        (name = "admin-ui", description = "SDUI admin pages"),
     ),
 )]
 pub struct LendingOpenApi;

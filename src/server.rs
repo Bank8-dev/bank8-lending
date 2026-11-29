@@ -119,7 +119,7 @@ pub fn routes(router: axum::Router<AppState>, state: AppState) -> axum::Router<A
         )
         // ── Collections ────────────────────────────────────────────────
         .route("/v1/collections/queue", get(handlers::collections_queue))
-        // ── Admin UI (RFW) + policy admin (§3.6) ───────────────────────
+        // ── Admin UI (SDUI) + policy admin (§3.6) ───────────────────────
         .route("/v1/admin/ui/{*page}", get(crate::admin_ui::get_admin_ui))
         .route("/v1/admin/overview", get(crate::admin_ui::admin_overview))
         .route(
