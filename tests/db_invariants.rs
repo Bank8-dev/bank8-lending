@@ -656,3 +656,159 @@ async fn syndication_share_windows_and_fractions_are_constrained() {
          violation rather than the insert being genuinely rejected"
     );
 }
+
+/// The allocation recorded for a movement must reflect the shares **in force on
+/// the movement's date**, and must sum to the movement.
+///
+/// This exercises `allocate_and_record` against the real schema rather than the
+/// pure function alone: the arithmetic is unit-tested, but a wiring defect -
+/// passing today's date, or only the current register - would leave every unit
+/// test green and allocate real movements wrongly.
+#[tokio::test]
+async fn a_syndicated_movement_allocates_by_the_shares_in_force() {
+    let Some(pool) = pool().await else { return };
+    let env = Uuid::new_v4();
+
+    let (rows, total) = with_tenant(&pool, env, |conn| {
+        Box::pin(async move {
+            let loan = seed_loan(conn, env).await;
+            let a = Uuid::new_v4();
+            let b = Uuid::new_v4();
+
+            // Participant A owned 100% until 2026-04-01; from then A and B are
+            // 60/40. A movement in February must credit A alone.
+            for (participant, fraction, from, to) in [
+                (a, "1", "2026-01-01", Some("2026-04-01")),
+                (a, "0.6", "2026-04-01", None),
+                (b, "0.4", "2026-04-01", None),
+            ] {
+                let sql = match to {
+                    Some(_) => {
+                        r#"INSERT INTO syndication_shares
+                             (env_id, loan_id, participant_account_id, share_fraction,
+                              effective_from, effective_to)
+                           VALUES ($1,$2,$3,$4,$5::date,$6::date)"#
+                    }
+                    None => {
+                        r#"INSERT INTO syndication_shares
+                             (env_id, loan_id, participant_account_id, share_fraction, effective_from)
+                           VALUES ($1,$2,$3,$4,$5::date)"#
+                    }
+                };
+                let mut q = sqlx::query(sql)
+                    .bind(env)
+                    .bind(loan)
+                    .bind(participant)
+                    .bind(fraction.parse::<rust_decimal::Decimal>().expect("fraction"))
+                    .bind(from);
+                if let Some(to) = to {
+                    q = q.bind(to);
+                }
+                q.execute(&mut *conn).await.expect("share");
+            }
+
+            // A February movement: before the sell-down.
+            let feb_txn = Uuid::new_v4();
+            let feb = bank8_lending_server::syndication::allocate_and_record(
+                &mut *conn,
+                env,
+                loan,
+                feb_txn,
+                "1000".parse().unwrap(),
+                chrono::NaiveDate::from_ymd_opt(2026, 2, 15).unwrap(),
+                2,
+            )
+            .await
+            .expect("allocate feb")
+            .expect("syndicated");
+
+            // A May movement: after it, split 60/40.
+            let may_txn = Uuid::new_v4();
+            let may = bank8_lending_server::syndication::allocate_and_record(
+                &mut *conn,
+                env,
+                loan,
+                may_txn,
+                "1000".parse().unwrap(),
+                chrono::NaiveDate::from_ymd_opt(2026, 5, 15).unwrap(),
+                2,
+            )
+            .await
+            .expect("allocate may")
+            .expect("syndicated");
+
+            // What actually landed in the table.
+            let stored = sqlx::query_scalar::<_, rust_decimal::Decimal>(
+                r#"SELECT COALESCE(SUM(amount), 0) FROM syndication_allocations
+                    WHERE env_id = $1 AND loan_transaction_id = $2"#,
+            )
+            .bind(env)
+            .bind(may_txn)
+            .fetch_one(&mut *conn)
+            .await
+            .expect("sum");
+
+            (vec![(feb.len(), feb[0].amount), (may.len(), may[0].amount)], stored)
+        })
+    })
+    .await;
+
+    assert_eq!(
+        rows[0].0, 1,
+        "in February only one participant was in force"
+    );
+    assert_eq!(
+        rows[0].1,
+        "1000.00".parse::<rust_decimal::Decimal>().unwrap()
+    );
+    assert_eq!(rows[1].0, 2, "by May the loan is split between two");
+    assert_eq!(
+        total,
+        "1000.00".parse::<rust_decimal::Decimal>().unwrap(),
+        "the recorded allocations must sum to the movement"
+    );
+}
+
+/// A loan with no share rows must not take a failure path.
+///
+/// `allocate_and_record` returns `None` rather than an error, because the
+/// overwhelming majority of loans are not syndicated - and treating that as an
+/// error would break every ordinary repayment.
+#[tokio::test]
+async fn an_unsyndicated_loan_records_nothing_and_succeeds() {
+    let Some(pool) = pool().await else { return };
+    let env = Uuid::new_v4();
+
+    let result = with_tenant(&pool, env, |conn| {
+        Box::pin(async move {
+            let loan = seed_loan(conn, env).await;
+            let out = bank8_lending_server::syndication::allocate_and_record(
+                &mut *conn,
+                env,
+                loan,
+                Uuid::new_v4(),
+                "500".parse().unwrap(),
+                chrono::NaiveDate::from_ymd_opt(2026, 2, 15).unwrap(),
+                2,
+            )
+            .await
+            .expect("must not error");
+            let count = sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM syndication_allocations WHERE env_id = $1",
+            )
+            .bind(env)
+            .fetch_one(&mut *conn)
+            .await
+            .expect("count");
+            (out.is_none(), count)
+        })
+    })
+    .await;
+
+    let (was_none, count) = result;
+    assert!(
+        was_none,
+        "an unsyndicated loan must report None, not an error"
+    );
+    assert_eq!(count, 0, "and must record no allocations");
+}

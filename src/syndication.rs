@@ -220,6 +220,153 @@ pub fn check_shares_complete(shares: &[Share], on: NaiveDate) -> Result<Decimal,
     Ok(total)
 }
 
+/// Why an allocation could not be recorded.
+#[derive(Debug)]
+pub enum RecordError {
+    /// The split itself refused.
+    Syndication(SyndicationError),
+    /// The database refused.
+    Database(sqlx::Error),
+}
+
+impl std::fmt::Display for RecordError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Syndication(e) => write!(f, "{e}"),
+            Self::Database(e) => write!(f, "recording the allocation: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for RecordError {}
+
+impl From<SyndicationError> for RecordError {
+    fn from(e: SyndicationError) -> Self {
+        Self::Syndication(e)
+    }
+}
+
+impl From<sqlx::Error> for RecordError {
+    fn from(e: sqlx::Error) -> Self {
+        Self::Database(e)
+    }
+}
+
+/// Load a loan's share register.
+///
+/// Returns every share row, including superseded ones: the register is a
+/// history, and a movement is allocated by the shares in force on ITS date, so
+/// the caller must not be handed only today's.
+pub async fn load_register(
+    conn: &mut sqlx::PgConnection,
+    env_id: Uuid,
+    loan_id: Uuid,
+) -> Result<Vec<Share>, sqlx::Error> {
+    use sqlx::Row as _;
+    let rows = sqlx::query(
+        r#"SELECT participant_account_id, share_fraction, effective_from, effective_to
+             FROM syndication_shares
+            WHERE env_id = $1 AND loan_id = $2
+            ORDER BY effective_from, participant_account_id"#,
+    )
+    .bind(env_id)
+    .bind(loan_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|r| Share {
+            participant_account_id: r.get("participant_account_id"),
+            share_fraction: r.get("share_fraction"),
+            effective_from: r.get("effective_from"),
+            effective_to: r.get("effective_to"),
+        })
+        .collect())
+}
+
+/// Record an already-computed split against a loan transaction.
+///
+/// Separate from [`allocate_and_record`] for the disbursement path: a syndicated
+/// drawdown must post each participant's funding BEFORE the loan transaction row
+/// exists (the row needs a posting id, and there is one posting per participant),
+/// so the split is computed and posted first and recorded here once the
+/// transaction id is known.
+pub async fn record_allocations(
+    conn: &mut sqlx::PgConnection,
+    env_id: Uuid,
+    loan_id: Uuid,
+    loan_transaction_id: Uuid,
+    allocations: &[ParticipantAllocation],
+) -> Result<(), sqlx::Error> {
+    for a in allocations {
+        sqlx::query(
+            r#"INSERT INTO syndication_allocations
+                 (env_id, loan_id, loan_transaction_id, participant_account_id,
+                  share_fraction, amount)
+               VALUES ($1, $2, $3, $4, $5, $6)
+               ON CONFLICT (loan_transaction_id, participant_account_id) DO NOTHING"#,
+        )
+        .bind(env_id)
+        .bind(loan_id)
+        .bind(loan_transaction_id)
+        .bind(a.participant_account_id)
+        .bind(a.share_fraction)
+        .bind(a.amount)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Allocate one loan movement across the syndicate and record the split.
+///
+/// # Returns
+///
+/// `None` when the loan is **not syndicated** - no share rows exist. That is the
+/// ordinary case and must not be an error, or every un-syndicated loan would
+/// take a failure path.
+///
+/// `Some(allocations)` when shares exist. The rows are written to
+/// `syndication_allocations` under
+/// `UNIQUE (loan_transaction_id, participant_account_id)`, so a retried request
+/// collides rather than paying a participant twice. **The caller acts on those
+/// rows** to fund the movement - this function records the split; it does not
+/// move money.
+///
+/// # Why the caller must act on the result
+///
+/// A syndicated loan is funded by its participants. If the caller posts the
+/// borrower's movement from one account and ignores the allocation, the other
+/// participants' shares are never funded and the bank silently carries the whole
+/// position. Returning the rows rather than posting them keeps the money path in
+/// one place, but it only works if the caller uses them.
+pub async fn allocate_and_record(
+    conn: &mut sqlx::PgConnection,
+    env_id: Uuid,
+    loan_id: Uuid,
+    loan_transaction_id: Uuid,
+    amount: Decimal,
+    movement_date: NaiveDate,
+    scale: u32,
+) -> Result<Option<Vec<ParticipantAllocation>>, RecordError> {
+    let register = load_register(&mut *conn, env_id, loan_id).await?;
+    if register.is_empty() {
+        return Ok(None);
+    }
+
+    let allocations = allocate_movement(amount, &register, movement_date, scale)?;
+
+    record_allocations(
+        &mut *conn,
+        env_id,
+        loan_id,
+        loan_transaction_id,
+        &allocations,
+    )
+    .await?;
+    Ok(Some(allocations))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,6 +616,44 @@ mod tests {
         let out_a = allocate_movement(d("100"), &a, day(2026, 2, 1), 2).expect("ok");
         let out_b = allocate_movement(d("100"), &b, day(2026, 2, 1), 2).expect("ok");
         assert_eq!(out_a, out_b, "row order must not change the allocation");
+    }
+
+    #[test]
+    fn a_drawdown_funding_split_sums_to_the_drawdown() {
+        // The disbursement path: each participant funds its share, so the
+        // contribution amounts must sum to exactly what the borrower receives.
+        // If they do not, the borrower is funded by money that was never
+        // contributed - or the participants contribute more than was lent.
+        let from = day(2026, 1, 1);
+        let shares = vec![
+            share(1, "0.35", from),
+            share(2, "0.35", from),
+            share(99, "0.3", from),
+        ];
+        for amount in ["10000", "1234.56", "0.03", "99999.99"] {
+            let out = allocate_movement(d(amount), &shares, day(2026, 2, 1), 2).expect("ok");
+            let funded: Decimal = out.iter().map(|a| a.amount).sum();
+            assert_eq!(
+                funded,
+                d(amount),
+                "participant funding must sum to the drawdown {amount}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_lead_bank_funds_its_own_share_not_the_remainder() {
+        // A drawdown must not silently fall entirely on the lead because the
+        // participants' rows were ignored.
+        let from = day(2026, 1, 1);
+        let shares = vec![share(1, "0.6", from), share(99, "0.4", from)];
+        let out = allocate_movement(d("1000"), &shares, day(2026, 2, 1), 2).expect("ok");
+        assert_eq!(out.len(), 2, "both participants fund the drawdown");
+        let lead = out
+            .iter()
+            .find(|a| a.participant_account_id == p(99))
+            .expect("lead present");
+        assert_eq!(lead.amount, d("400.00"), "the lead funds only its share");
     }
 
     #[test]

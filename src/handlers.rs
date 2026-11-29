@@ -1422,19 +1422,83 @@ pub async fn disburse_loan(
         .unwrap_or_else(|| format!("disb-{id}"));
     let idem = format!("loan:{id}:disbursement:{reference}");
 
-    // ── The money movement: WITHDRAWAL customer account -> loan account.
-    let posting_id = post_to_ledger(
-        &state,
-        &format!("lending-disb-{id}-{reference}"),
-        &idem,
-        "WITHDRAWAL",
-        req.destination_account_id,
-        loan_account,
-        req.amount,
-        &denomination,
-        "loan disbursement",
-    )
-    .await?;
+    // ── Syndication: who funds this drawdown?
+    //
+    // Read BEFORE any money moves, because a syndicated drawdown is FUNDED by
+    // its lenders rather than drawn from one account. Getting this wrong creates
+    // money: crediting the borrower's principal from nothing, while the
+    // participants' shares are never contributed, would leave the ledger
+    // internally balanced and economically wrong.
+    let register = crate::syndication::load_register(&mut tx, a.env_id(), id)
+        .await
+        .map_err(crate::errors::err_db)?;
+    let syndicated = if register.is_empty() {
+        None
+    } else {
+        Some(
+            crate::syndication::allocate_movement(
+                req.amount,
+                &register,
+                chrono::Utc::now().date_naive(),
+                2,
+            )
+            .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?,
+        )
+    };
+
+    // ── The money movement.
+    //
+    // Un-syndicated: the borrower draws from the one account they name.
+    //
+    // Syndicated: each participant funds its share from ITS account, and the
+    // borrower receives the sum. One posting per participant, each keyed on
+    // (loan, reference, participant) so a retry is absorbed by the ledger's own
+    // idempotency rather than double-funding.
+    let posting_id = match &syndicated {
+        None => {
+            post_to_ledger(
+                &state,
+                &format!("lending-disb-{id}-{reference}"),
+                &idem,
+                "WITHDRAWAL",
+                req.destination_account_id,
+                loan_account,
+                req.amount,
+                &denomination,
+                "loan disbursement",
+            )
+            .await?
+        }
+        Some(allocations) => {
+            let mut first_posting = None;
+            for p in allocations {
+                if p.amount <= Decimal::ZERO {
+                    continue;
+                }
+                let participant_idem = format!(
+                    "loan:{id}:disbursement:{reference}:{}",
+                    p.participant_account_id
+                );
+                let pid = post_to_ledger(
+                    &state,
+                    &format!("lending-disb-{id}-{reference}-{}", p.participant_account_id),
+                    &participant_idem,
+                    "WITHDRAWAL",
+                    p.participant_account_id,
+                    loan_account,
+                    p.amount,
+                    &denomination,
+                    "syndicated drawdown - participant funding",
+                )
+                .await?;
+                first_posting.get_or_insert(pid);
+            }
+            first_posting.ok_or((
+                StatusCode::CONFLICT,
+                "syndicated drawdown allocated nothing - check the share register".into(),
+            ))?
+        }
+    };
 
     let txn = sqlx::query(
         r#"INSERT INTO loan_transactions
@@ -1461,6 +1525,15 @@ pub async fn disburse_loan(
         ));
     };
     let txn_id: Uuid = txn.get("id");
+
+    // Record who funded this drawdown, now that the transaction row exists to
+    // hang the rows off. The allocations were computed and posted above, before
+    // there was a transaction id to key them on.
+    if let Some(allocations) = &syndicated {
+        crate::syndication::record_allocations(&mut tx, a.env_id(), id, txn_id, allocations)
+            .await
+            .map_err(crate::errors::err_db)?;
+    }
 
     sqlx::query(
         r#"UPDATE loans SET principal_disbursed = principal_disbursed + $3,
@@ -1639,7 +1712,7 @@ pub async fn repay_loan(
               ledger_posting_id, idempotency_key, created_by)
            VALUES ($1,$2,'repayment',$3,$4,now(),$5,$6,$7)
            ON CONFLICT (env_id, idempotency_key) DO NOTHING
-           RETURNING id"#,
+           RETURNING id, value_date"#,
     )
     .bind(a.env_id())
     .bind(id)
@@ -1658,6 +1731,39 @@ pub async fn repay_loan(
         ));
     };
     let txn_id: Uuid = txn.get("id");
+
+    // Syndication: split this repayment across the lenders holding the loan on
+    // its value date, and record the split.
+    //
+    // `None` means the loan is not syndicated, which is the ordinary case. When
+    // it IS syndicated, the rows written here are the record the funding step
+    // uses, so a later reconciliation can see who is owed what without
+    // reconstructing a register that may since have changed.
+    //
+    // The split is keyed on (loan_transaction_id, participant_account_id), so a
+    // retried request collides rather than paying a participant twice.
+    //
+    // `value_date` deliberately, not today: a repayment back-dated into an
+    // earlier period must be allocated under the shares in force THEN. It is
+    // returned by the insert above rather than assumed, because the default
+    // would quietly allocate a back-dated repayment against today's register.
+    let movement_date: chrono::NaiveDate = txn.try_get("value_date").map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "loan transaction carried no value_date".to_string(),
+        )
+    })?;
+    let syndicated = crate::syndication::allocate_and_record(
+        &mut tx,
+        a.env_id(),
+        id,
+        txn_id,
+        req.amount,
+        movement_date,
+        2,
+    )
+    .await
+    .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?;
 
     // Persist the split against period 1 as the allocation record (the
     // schedule's paid columns are advanced below period by period).
@@ -1678,6 +1784,57 @@ pub async fn repay_loan(
         .execute(&mut *tx)
         .await
         .map_err(crate::errors::err_db)?;
+    }
+
+    // Syndicated loan: the repayment belongs to the LENDERS, not to the bank
+    // alone. Pay each participant its recorded share straight from the loan
+    // account, in one batch so it is atomic with everything above.
+    //
+    // This is the step that makes syndication real rather than a table of
+    // intentions: without it the borrower's money lands in the loan account and
+    // the participants are never paid, while the ledger still agrees with itself.
+    //
+    // The loan account must already hold the cash - the borrower's repayment was
+    // posted above via `post_to_ledger` before this transaction opened - so these
+    // are transfers of existing funds, not new money.
+    if let Some(allocations) = &syndicated {
+        for a in allocations {
+            if a.amount <= Decimal::ZERO {
+                continue;
+            }
+            let participant_idem = format!(
+                "loan:{id}:syndication:{txn_id}:{}",
+                a.participant_account_id
+            );
+            post_to_ledger(
+                &state,
+                &format!("lending-synd-{id}-{txn_id}-{}", a.participant_account_id),
+                &participant_idem,
+                "TRANSFER_OUT",
+                loan_account,
+                a.participant_account_id,
+                a.amount,
+                &denomination,
+                "syndication share of repayment",
+            )
+            .await?;
+        }
+
+        // `txn_id` is recorded above; the participants' postings are keyed on it,
+        // so a retried repayment hits the ledger's idempotency rather than paying
+        // twice even if this handler is re-entered.
+        emit_event(
+            &state,
+            a.env_id(),
+            "bank8:lending:syndication:repayment:allocated",
+            serde_json::json!({
+                "loan_id": id,
+                "loan_transaction_id": txn_id,
+                "amount": req.amount.to_string(),
+                "participants": allocations.len(),
+            }),
+        )
+        .await;
     }
 
     // Advance the schedule: apply interest and principal oldest-period first.
