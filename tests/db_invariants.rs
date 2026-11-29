@@ -21,7 +21,6 @@
 //! green - but `scripts/test-db.sh` always supplies one, so CI never gets a
 //! silent pass. Run them with `make test-db`.
 
-use sqlx::postgres::PgPoolOptions;
 use sqlx::Row;
 use uuid::Uuid;
 

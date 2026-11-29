@@ -543,7 +543,6 @@ pub fn compute_arrears(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use uuid::Uuid as _;
 
     fn dec(s: &str) -> Decimal {
         s.parse().expect("valid decimal")
