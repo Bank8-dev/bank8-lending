@@ -12,6 +12,7 @@ pub mod domain;
 pub mod errors;
 pub mod handlers;
 pub mod openapi;
+pub mod syndication;
 
 // The utoipa dump for registration::print - mirrored from main.rs.
 #[cfg_attr(test, allow(dead_code))]

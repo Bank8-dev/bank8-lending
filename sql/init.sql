@@ -319,6 +319,58 @@ CREATE TABLE IF NOT EXISTS lending.rate_changes (
 CREATE INDEX IF NOT EXISTS idx_lending_rate_changes_loan
     ON lending.rate_changes (env_id, loan_id, effective_date DESC);
 
+-- ── Syndication (EQU-2) ──────────────────────────────────────────────────
+--
+-- Several lenders funding one loan. The bank's own lead share is an ordinary
+-- participant row, never an implicit remainder: treating it as the remainder
+-- works until a participant is added mid-loan, at which point the lead's take
+-- changes without anyone deciding that.
+
+CREATE TABLE IF NOT EXISTS lending.syndication_shares (
+    id                      UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    env_id                  UUID NOT NULL,
+    loan_id                 UUID NOT NULL REFERENCES lending.loans(id),
+    -- The account that funds this participant's portion and receives its
+    -- repayments. An external lender is an account like any other, and the
+    -- bank's lead share is a row here too.
+    participant_account_id  UUID NOT NULL,
+    -- Proportion of one (0.4 = 40%). Fractions in force on any date must sum to
+    -- exactly one while the loan is fully syndicated.
+    share_fraction          NUMERIC(20,10) NOT NULL
+        CHECK (share_fraction > 0 AND share_fraction <= 1),
+    -- Effective-dated because a participant can sell down mid-loan. The window is
+    -- [effective_from, effective_to) - the end is EXCLUSIVE, so a sell-down dated
+    -- X and its replacement starting X do not both apply on X.
+    effective_from          DATE NOT NULL,
+    effective_to            DATE,
+    created_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT syndication_share_window_valid
+        CHECK (effective_to IS NULL OR effective_to > effective_from)
+);
+CREATE INDEX IF NOT EXISTS idx_lending_syndication_shares_loan
+    ON lending.syndication_shares (env_id, loan_id, effective_from);
+
+-- One allocation row per (movement, participant). This is the idempotency spine:
+-- a replayed movement collides rather than paying the same participant twice, and
+-- the rows are the record from which a payment can be re-explained after the
+-- register has changed.
+CREATE TABLE IF NOT EXISTS lending.syndication_allocations (
+    id                      UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    env_id                  UUID NOT NULL,
+    loan_id                 UUID NOT NULL REFERENCES lending.loans(id),
+    -- The movement being split. A loan transaction id, not a new movement.
+    loan_transaction_id     UUID NOT NULL,
+    participant_account_id  UUID NOT NULL,
+    -- The share in force on the MOVEMENT's date, frozen here: allocation is by
+    -- that share, never by today's.
+    share_fraction          NUMERIC(20,10) NOT NULL CHECK (share_fraction > 0),
+    amount                  NUMERIC(28,10) NOT NULL CHECK (amount > 0),
+    created_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (loan_transaction_id, participant_account_id)
+);
+CREATE INDEX IF NOT EXISTS idx_lending_syndication_allocations_txn
+    ON lending.syndication_allocations (env_id, loan_transaction_id);
+
 -- ── Env-scoped RLS (every table) ─────────────────────────────────────────
 DO $$
 DECLARE t TEXT;
@@ -328,7 +380,8 @@ BEGIN
         'schedule_template_versions','loan_applications','loans',
         'loan_schedules','loan_schedule_periods','loan_transactions',
         'payment_allocations','loan_accruals','delinquency_state',
-        'restructures','write_offs','collateral','guarantors','rate_changes'
+        'restructures','write_offs','collateral','guarantors','rate_changes',
+        'syndication_shares','syndication_allocations'
     ] LOOP
         EXECUTE format('ALTER TABLE lending.%I ENABLE ROW LEVEL SECURITY', t);
         EXECUTE format('ALTER TABLE lending.%I FORCE ROW LEVEL SECURITY', t);
@@ -338,6 +391,21 @@ BEGIN
             t, t
         );
     END LOOP;
+END $$;
+
+-- The grant is authoritative: REVOKE first, so re-applying over a database where
+-- broader privileges had once been granted results in the state this file
+-- describes rather than preserving the older, wider grant.
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'bank8_lending_service') THEN
+        REVOKE ALL ON lending.syndication_shares FROM bank8_lending_service;
+        REVOKE ALL ON lending.syndication_allocations FROM bank8_lending_service;
+        -- Shares are configuration and are superseded by a later row, never
+        -- updated in place; allocations are immutable history.
+        GRANT SELECT, INSERT, UPDATE ON lending.syndication_shares TO bank8_lending_service;
+        GRANT SELECT, INSERT ON lending.syndication_allocations TO bank8_lending_service;
+    END IF;
 END $$;
 
 -- ── Producer tables (DBX §6.7 outbox, §6.8 audit journal) ───────────────

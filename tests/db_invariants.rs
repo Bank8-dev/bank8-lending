@@ -485,3 +485,170 @@ async fn money_columns_keep_full_precision() {
         "money must stay NUMERIC(28,10) across every service"
     );
 }
+
+/// The syndication tables must be tenant-isolated, and a replayed movement must
+/// not pay a participant twice.
+///
+/// The idempotency key is asserted as a schema fact because the failure mode is
+/// money: without `UNIQUE (loan_transaction_id, participant_account_id)` a retried
+/// repayment credits every participant a second time, and nothing at runtime
+/// notices.
+#[tokio::test]
+async fn syndication_is_tenant_scoped_and_allocates_a_movement_once() {
+    let Some(pool) = pool().await else { return };
+    let env = Uuid::new_v4();
+
+    for table in ["syndication_shares", "syndication_allocations"] {
+        let (rls, force_rls, policies): (bool, bool, i64) = sqlx::query_as(
+            r#"SELECT c.relrowsecurity, c.relforcerowsecurity,
+                      (SELECT count(*) FROM pg_policy p WHERE p.polrelid = c.oid)
+                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'lending' AND c.relname = $1"#,
+        )
+        .bind(table)
+        .fetch_one(&pool)
+        .await
+        .expect("schema probe");
+        assert!(rls, "lending.{table} must have RLS enabled");
+        assert!(
+            force_rls,
+            "lending.{table} must FORCE RLS - the owner is not exempt"
+        );
+        assert!(policies > 0, "lending.{table} must carry a policy");
+    }
+
+    let (first, replay, count) = with_tenant(&pool, env, |conn| {
+        Box::pin(async move {
+            let loan = seed_loan(conn, env).await;
+            let txn = Uuid::new_v4();
+            let participant = Uuid::new_v4();
+            let sql = r#"INSERT INTO syndication_allocations
+                           (env_id, loan_id, loan_transaction_id, participant_account_id,
+                            share_fraction, amount)
+                         VALUES ($1, $2, $3, $4, 0.4, 400)
+                         ON CONFLICT (loan_transaction_id, participant_account_id) DO NOTHING"#;
+            let first = sqlx::query(sql)
+                .bind(env)
+                .bind(loan)
+                .bind(txn)
+                .bind(participant)
+                .execute(&mut *conn)
+                .await
+                .expect("first")
+                .rows_affected();
+            let replay = sqlx::query(sql)
+                .bind(env)
+                .bind(loan)
+                .bind(txn)
+                .bind(participant)
+                .execute(&mut *conn)
+                .await
+                .expect("replay")
+                .rows_affected();
+            let count = sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM syndication_allocations WHERE env_id = $1",
+            )
+            .bind(env)
+            .fetch_one(&mut *conn)
+            .await
+            .expect("count");
+            (first, replay, count)
+        })
+    })
+    .await;
+
+    assert_eq!(first, 1, "the first allocation is recorded");
+    assert_eq!(replay, 0, "a replayed movement must not pay twice");
+    assert_eq!(count, 1, "exactly one allocation row survives");
+}
+
+/// A share window must be well-formed and a fraction must be a real proportion.
+///
+/// `effective_to` is EXCLUSIVE, so a zero-length or reversed window would mean a
+/// share that is never in force - or, worse, a sell-down whose replacement also
+/// fails to apply, leaving the loan owned by nobody on that date.
+///
+/// Each negative case runs inside its own SAVEPOINT. A constraint violation
+/// aborts the surrounding transaction (25P02), so without the savepoint every
+/// statement after the first failure is refused for an unrelated reason and the
+/// later assertions pass vacuously - which is exactly how this test first failed:
+/// the well-formed insert was blocked by the *previous* test's deliberate
+/// violation, not by any rule of its own.
+#[tokio::test]
+async fn syndication_share_windows_and_fractions_are_constrained() {
+    let Some(pool) = pool().await else { return };
+    let env = Uuid::new_v4();
+
+    let outcomes = with_tenant(&pool, env, |conn| {
+        Box::pin(async move {
+            let loan = seed_loan(conn, env).await;
+
+            // Run one insert in its own savepoint, returning whether it was
+            // accepted. Rolling back to the savepoint leaves the transaction
+            // usable for the next case.
+            async fn attempt(
+                conn: &mut sqlx::PgConnection,
+                env: Uuid,
+                loan: Uuid,
+                fraction: &str,
+                from: &str,
+                to: Option<&str>,
+            ) -> bool {
+                sqlx::query("SAVEPOINT share_case")
+                    .execute(&mut *conn)
+                    .await
+                    .expect("savepoint");
+                let sql = match to {
+                    Some(_) => {
+                        r#"INSERT INTO syndication_shares
+                             (env_id, loan_id, participant_account_id, share_fraction,
+                              effective_from, effective_to)
+                           VALUES ($1, $2, $3, $4, $5::date, $6::date)"#
+                    }
+                    None => {
+                        r#"INSERT INTO syndication_shares
+                             (env_id, loan_id, participant_account_id, share_fraction,
+                              effective_from)
+                           VALUES ($1, $2, $3, $4, $5::date)"#
+                    }
+                };
+                let mut q = sqlx::query(sql)
+                    .bind(env)
+                    .bind(loan)
+                    .bind(Uuid::new_v4())
+                    .bind(fraction.parse::<rust_decimal::Decimal>().expect("fraction"))
+                    .bind(from);
+                if let Some(to) = to {
+                    q = q.bind(to);
+                }
+                let ok = q.execute(&mut *conn).await.is_ok();
+                // Either way, undo, so the next case starts clean.
+                sqlx::query("ROLLBACK TO SAVEPOINT share_case")
+                    .execute(&mut *conn)
+                    .await
+                    .expect("rollback to savepoint");
+                ok
+            }
+
+            let reversed_ok = attempt(conn, env, loan, "0.5", "2026-06-01", Some("2026-01-01")).await;
+            let empty_ok = attempt(conn, env, loan, "0.5", "2026-06-01", Some("2026-06-01")).await;
+            let over_one_ok = attempt(conn, env, loan, "1.5", "2026-01-01", None).await;
+            let zero_ok = attempt(conn, env, loan, "0", "2026-01-01", None).await;
+            let valid_ok = attempt(conn, env, loan, "0.4", "2026-01-01", None).await;
+            (reversed_ok, empty_ok, over_one_ok, zero_ok, valid_ok)
+        })
+    })
+    .await;
+
+    let (reversed_ok, empty_ok, over_one_ok, zero_ok, valid_ok) = outcomes;
+    assert!(!reversed_ok, "a window ending before it starts must be refused");
+    assert!(!empty_ok, "a zero-length window must be refused");
+    assert!(!over_one_ok, "a fraction above one must be refused");
+    assert!(!zero_ok, "a zero fraction must be refused");
+    assert!(
+        valid_ok,
+        "a well-formed share must be accepted - if this fails while the cases
+         above pass, the transaction was probably poisoned by an earlier
+         violation rather than the insert being genuinely rejected"
+    );
+}

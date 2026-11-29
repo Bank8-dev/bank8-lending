@@ -23,6 +23,8 @@ mod domain;
 mod errors;
 mod handlers;
 mod openapi;
+#[allow(dead_code)]
+mod syndication;
 
 // The utoipa dump as a fn pointer for registration.rs.
 #[cfg_attr(test, allow(dead_code))]
