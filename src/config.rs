@@ -62,8 +62,14 @@ impl LendingConfig {
                 .unwrap_or_else(|_| cfg.sentin8_auth_issuer()),
             sentin8_auth_jwks_url: env::var("SENTIN8_AUTH_JWKS_URL")
                 .unwrap_or_else(|_| cfg.sentin8_auth_jwks_url()),
-            sentin8_ledger_url: env::var("SENTIN8_LEDGER_URL")
-                .unwrap_or_else(|_| "https://bank8-ledger".into()),
+            // Derive the fully-qualified ledger host from the platform
+            // domain, the way Payments does (`cfg.platform_domain`). A bare
+            // `https://bank8-ledger` is not resolvable: every posting fails
+            // with "error sending request for url", which surfaces as a 502
+            // and reads like ledger being down.
+            sentin8_ledger_url: env::var("SENTIN8_LEDGER_URL").unwrap_or_else(
+                |_| format!("https://{}", cfg.platform_domain("bank8:ledger")),
+            ),
             sentin8_flow_url: env::var("SENTIN8_FLOW_URL")
                 .unwrap_or_else(|_| "https://sentin8-flow".into()),
             consume_families: env::var("BANK8_LENDING_CONSUME_FAMILIES")
