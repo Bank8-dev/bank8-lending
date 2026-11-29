@@ -1798,24 +1798,30 @@ pub async fn repay_loan(
     // posted above via `post_to_ledger` before this transaction opened - so these
     // are transfers of existing funds, not new money.
     if let Some(allocations) = &syndicated {
-        for a in allocations {
-            if a.amount <= Decimal::ZERO {
-                continue;
-            }
-            let participant_idem = format!(
-                "loan:{id}:syndication:{txn_id}:{}",
-                a.participant_account_id
-            );
-            post_to_ledger(
+        let legs: Vec<LedgerLeg> = allocations
+            .iter()
+            .filter(|x| x.amount > Decimal::ZERO)
+            .map(|x| LedgerLeg {
+                instruction_type: "TRANSFER_OUT".into(),
+                debit_account: loan_account,
+                credit_account: x.participant_account_id,
+                amount: x.amount,
+                description: format!(
+                    "syndication share of repayment {}",
+                    x.participant_account_id
+                ),
+            })
+            .collect();
+        if !legs.is_empty() {
+            // One batch: either every lender is paid or none is. Paying them one
+            // call at a time would leave a half-settled movement if the process
+            // died between lenders, with nothing to retry against.
+            post_batch_to_ledger(
                 &state,
-                &format!("lending-synd-{id}-{txn_id}-{}", a.participant_account_id),
-                &participant_idem,
-                "TRANSFER_OUT",
-                loan_account,
-                a.participant_account_id,
-                a.amount,
+                &format!("lending-synd-{id}-{txn_id}"),
+                &format!("loan:{id}:syndication:{txn_id}"),
                 &denomination,
-                "syndication share of repayment",
+                legs,
             )
             .await?;
         }
@@ -1920,6 +1926,16 @@ pub async fn repay_loan(
 /// forwarded from the caller. A ledger refusal is surfaced with the
 /// ledger's own status and body rather than rewritten, so an operator sees
 /// the real reason (module guard, balance, idempotency).
+/// One leg-pair for a ledger posting batch.
+pub(crate) struct LedgerLeg {
+    pub instruction_type: String,
+    pub debit_account: Uuid,
+    pub credit_account: Uuid,
+    pub amount: Decimal,
+    pub description: String,
+}
+
+/// Post ONE instruction - the common case, and a batch of one.
 #[allow(clippy::too_many_arguments)]
 async fn post_to_ledger(
     state: &AppState,
@@ -1932,6 +1948,37 @@ async fn post_to_ledger(
     denomination: &str,
     description: &str,
 ) -> Result<Uuid, (StatusCode, String)> {
+    post_batch_to_ledger(
+        state,
+        batch_id,
+        idempotency_key,
+        denomination,
+        vec![LedgerLeg {
+            instruction_type: instruction_type.into(),
+            debit_account,
+            credit_account,
+            amount,
+            description: description.into(),
+        }],
+    )
+    .await
+}
+
+/// Post several instructions to the ledger in ONE atomic batch.
+///
+/// The ledger accepts an `instructions` array and commits the whole batch or
+/// none of it, so a multi-participant movement belongs in one call rather than
+/// one call per participant. Posting them separately means a failure part-way
+/// through leaves the movement half-applied - some lenders paid, others not -
+/// with no compensating entry and nothing to retry against.
+#[allow(clippy::too_many_arguments)]
+async fn post_batch_to_ledger(
+    state: &AppState,
+    batch_id: &str,
+    idempotency_key: &str,
+    denomination: &str,
+    legs: Vec<LedgerLeg>,
+) -> Result<Uuid, (StatusCode, String)> {
     let Some(http) = state.config.ledger_http.as_ref() else {
         // Fail closed: without the certificate-presenting transport the
         // money path must refuse rather than fall back to a weaker channel.
@@ -1941,18 +1988,24 @@ async fn post_to_ledger(
         ));
     };
 
+    let instructions: Vec<serde_json::Value> = legs
+        .iter()
+        .map(|l| {
+            serde_json::json!({
+                "instruction_type": l.instruction_type,
+                "debit_account": l.debit_account,
+                "credit_account": l.credit_account,
+                "amount": l.amount.to_string(),
+                "denomination": denomination,
+                "description": l.description,
+            })
+        })
+        .collect();
     let body = serde_json::json!({
         "batch_id": batch_id,
         "idempotency_key": idempotency_key,
         "dry_run": false,
-        "instructions": [{
-            "instruction_type": instruction_type,
-            "debit_account": debit_account,
-            "credit_account": credit_account,
-            "amount": amount.to_string(),
-            "denomination": denomination,
-            "description": description,
-        }],
+        "instructions": instructions,
     });
 
     let url = format!(
