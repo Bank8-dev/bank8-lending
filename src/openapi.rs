@@ -55,7 +55,6 @@ use crate::handlers;
         handlers::create_rate_change,
     ),
     components(schemas(
-        handlers::HealthResponse,
         handlers::LoanProductResponse,
         handlers::CreateLoanProductRequest,
         handlers::LoanProductVersionResponse,

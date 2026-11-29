@@ -82,17 +82,21 @@ pub(crate) async fn emit_event(
 
 // ── Health ────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Serialize, ToSchema)]
-pub struct HealthResponse {
-    pub status: String,
-    pub service: String,
-}
-
-#[utoipa::path(get, path = "/v1/health", responses((status = 200, body = HealthResponse)))]
-pub async fn health() -> Json<HealthResponse> {
-    Json(HealthResponse {
-        status: "ok".into(),
-        service: "bank8:lending".into(),
+#[utoipa::path(get, path = "/v1/health", responses((status = 200, body = sentin8::middleware::health::LiveHealth)))]
+/// `GET /v1/health` - service health payload.
+///
+/// Carries the binary's build identity (`version`/`build`) so Sentin8:Captain's
+/// monitor can populate the VERSION column for this instance. It reports the
+/// consuming BINARY's identity, never a shared crate's: captain reads these two
+/// top-level keys off this exact response, and a service that omits them shows
+/// blank in `make status` even while it is healthy and serving traffic.
+pub async fn health() -> Json<sentin8::middleware::health::LiveHealth> {
+    Json(sentin8::middleware::health::LiveHealth {
+        status: "ok".to_string(),
+        service: Some("lending".to_string()),
+        version: Some(sentin8::build_info::id()),
+        build: Some(sentin8::build_info::build_hash().to_string()),
+        active_connections: None,
     })
 }
 
