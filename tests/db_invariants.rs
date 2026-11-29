@@ -630,7 +630,8 @@ async fn syndication_share_windows_and_fractions_are_constrained() {
                 ok
             }
 
-            let reversed_ok = attempt(conn, env, loan, "0.5", "2026-06-01", Some("2026-01-01")).await;
+            let reversed_ok =
+                attempt(conn, env, loan, "0.5", "2026-06-01", Some("2026-01-01")).await;
             let empty_ok = attempt(conn, env, loan, "0.5", "2026-06-01", Some("2026-06-01")).await;
             let over_one_ok = attempt(conn, env, loan, "1.5", "2026-01-01", None).await;
             let zero_ok = attempt(conn, env, loan, "0", "2026-01-01", None).await;
@@ -641,7 +642,10 @@ async fn syndication_share_windows_and_fractions_are_constrained() {
     .await;
 
     let (reversed_ok, empty_ok, over_one_ok, zero_ok, valid_ok) = outcomes;
-    assert!(!reversed_ok, "a window ending before it starts must be refused");
+    assert!(
+        !reversed_ok,
+        "a window ending before it starts must be refused"
+    );
     assert!(!empty_ok, "a zero-length window must be refused");
     assert!(!over_one_ok, "a fraction above one must be refused");
     assert!(!zero_ok, "a zero fraction must be refused");
