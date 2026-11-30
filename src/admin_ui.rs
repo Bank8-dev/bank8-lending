@@ -138,6 +138,19 @@ fn templates_page() -> AdminUiPage {
             "Simulatable templates",
             "Templates are versioned and simulatable. A preview writes nothing, so a product decision has evidence before a customer sees a payment plan - and a schedule that does not amortize to zero is refused, never plugged.",
         ))
+        .widget(SduiWidget::DataTable(WidgetDataTable {
+            columns: vec![
+                column("name", "Template", true),
+                column("latest_version", "Latest version", true),
+            ],
+            data_endpoint: "/schedule-templates".into(),
+            sortable: true,
+            filterable: true,
+            page_size: 50,
+            empty_message: Some("No schedule templates yet.".into()),
+            row_link: None,
+            row_actions: vec![],
+        }))
         .build()
 }
 
@@ -147,6 +160,23 @@ fn applications_page() -> AdminUiPage {
             "Origination",
             "Draft to submitted to approved or rejected. Approval requires an audited actor, and a loan opens only from an approved application, binding its ledger account in the same flow.",
         ))
+        .widget(SduiWidget::DataTable(WidgetDataTable {
+            columns: vec![
+                column("customer_id", "Customer", false),
+                column("requested_amount", "Requested", true),
+                column("denomination", "Currency", true),
+                column("requested_term_months", "Term (mo)", true),
+                column("status", "Status", true),
+                column("decided_at", "Decided", true),
+            ],
+            data_endpoint: "/applications".into(),
+            sortable: true,
+            filterable: true,
+            page_size: 50,
+            empty_message: Some("No applications yet.".into()),
+            row_link: None,
+            row_actions: vec![],
+        }))
         .build()
 }
 
@@ -210,6 +240,23 @@ fn collateral_page() -> AdminUiPage {
             "Security and guarantors",
             "Collateral carries a valuation and coverage is advisory per product: a shortfall is recorded rather than silently allowed or silently blocked.",
         ))
+        .widget(SduiWidget::DataTable(WidgetDataTable {
+            columns: vec![
+                column("loan_id", "Loan", false),
+                column("collateral_type", "Type", true),
+                column("description", "Description", false),
+                column("valuation", "Valuation", true),
+                column("denomination", "Currency", true),
+                column("valued_at", "Valued", true),
+            ],
+            data_endpoint: "/collateral".into(),
+            sortable: true,
+            filterable: true,
+            page_size: 50,
+            empty_message: Some("No collateral registered yet.".into()),
+            row_link: None,
+            row_actions: vec![],
+        }))
         .build()
 }
 

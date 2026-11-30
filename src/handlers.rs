@@ -2824,3 +2824,185 @@ pub async fn create_rate_change(
         effective_date: row.get("effective_date"),
     }))
 }
+
+// ── Read-only lists for the operator pages (SDUI tables) ──────────────────
+//
+// The Templates, Applications and Collateral pages are read surfaces that had
+// no list endpoint, so they rendered prose and no data. These are plain
+// tenant-scoped reads through the SAME scopes the write paths already use.
+
+/// A schedule template with its latest version.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ScheduleTemplateSummary {
+    pub id: Uuid,
+    pub name: String,
+    pub latest_version: Option<i32>,
+}
+
+/// `GET /v1/schedule-templates` - list schedule templates.
+#[utoipa::path(
+    get,
+    path = "/v1/schedule-templates",
+    responses(
+        (status = 200, body = [ScheduleTemplateSummary]),
+        (status = 403, description = "Missing bank8:lending:schedules:read scope"),
+    ),
+    security(("bank8:lending:schedules:read" = [])),
+    tag = "lending",
+)]
+pub async fn list_schedule_templates(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ScheduleTemplateSummary>>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:lending:schedules:read"),
+    )
+    .await?;
+    let mut conn = state.pool.begin().await.map_err(crate::errors::err_db)?;
+    set_tenant_context(&mut conn, a.env_id()).await;
+    let rows = sqlx::query(
+        "SELECT t.id, t.name, MAX(v.version) AS latest_version
+           FROM schedule_templates t
+           LEFT JOIN schedule_template_versions v ON v.schedule_template_id = t.id
+          WHERE t.env_id = $1
+          GROUP BY t.id, t.name
+          ORDER BY t.name LIMIT 500",
+    )
+    .bind(a.env_id())
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(crate::errors::err_db)?;
+    Ok(Json(
+        rows.iter()
+            .map(|r| ScheduleTemplateSummary {
+                id: r.get("id"),
+                name: r.get("name"),
+                latest_version: r.get("latest_version"),
+            })
+            .collect(),
+    ))
+}
+
+/// An application in the origination pipeline.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct LoanApplicationSummary {
+    pub id: Uuid,
+    pub customer_id: Uuid,
+    pub loan_product_id: Uuid,
+    pub requested_amount: Decimal,
+    pub requested_term_months: i32,
+    pub denomination: String,
+    pub status: String,
+    pub decided_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// `GET /v1/applications` - list loan applications, newest first.
+///
+/// Origination was create-only, so a pending application could not be found
+/// again from the console - the queue an approver works did not exist.
+#[utoipa::path(
+    get,
+    path = "/v1/applications",
+    responses(
+        (status = 200, body = [LoanApplicationSummary]),
+        (status = 403, description = "Missing bank8:lending:applications:read scope"),
+    ),
+    security(("bank8:lending:applications:read" = [])),
+    tag = "lending",
+)]
+pub async fn list_applications(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<LoanApplicationSummary>>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:lending:applications:read"),
+    )
+    .await?;
+    let mut conn = state.pool.begin().await.map_err(crate::errors::err_db)?;
+    set_tenant_context(&mut conn, a.env_id()).await;
+    let rows = sqlx::query(
+        "SELECT id, customer_id, loan_product_id, requested_amount,
+                requested_term_months, denomination, status, decided_at
+           FROM loan_applications WHERE env_id = $1
+          ORDER BY created_at DESC LIMIT 500",
+    )
+    .bind(a.env_id())
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(crate::errors::err_db)?;
+    Ok(Json(
+        rows.iter()
+            .map(|r| LoanApplicationSummary {
+                id: r.get("id"),
+                customer_id: r.get("customer_id"),
+                loan_product_id: r.get("loan_product_id"),
+                requested_amount: r.get("requested_amount"),
+                requested_term_months: r.get("requested_term_months"),
+                denomination: r.get("denomination"),
+                status: r.get("status"),
+                decided_at: r.get("decided_at"),
+            })
+            .collect(),
+    ))
+}
+
+/// `GET /v1/collateral` - list ALL security registered in this env.
+///
+/// The existing read is per-loan (`/v1/loans/{id}/collateral`), which cannot
+/// answer "what security do we hold?" - the question the Collateral page
+/// exists to answer.
+#[utoipa::path(
+    get,
+    path = "/v1/collateral",
+    responses(
+        (status = 200, body = [CollateralResponse]),
+        (status = 403, description = "Missing bank8:lending:collateral:read scope"),
+    ),
+    security(("bank8:lending:collateral:read" = [])),
+    tag = "lending",
+)]
+pub async fn list_all_collateral(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<CollateralResponse>>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:lending:collateral:read"),
+    )
+    .await?;
+    let mut conn = state.pool.begin().await.map_err(crate::errors::err_db)?;
+    set_tenant_context(&mut conn, a.env_id()).await;
+    let rows = sqlx::query(
+        "SELECT id, loan_id, collateral_type, description, valuation,
+                denomination, valued_at
+           FROM collateral WHERE env_id = $1 ORDER BY valued_at DESC LIMIT 500",
+    )
+    .bind(a.env_id())
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(crate::errors::err_db)?;
+    Ok(Json(
+        rows.iter()
+            .map(|r| CollateralResponse {
+                id: r.get("id"),
+                loan_id: r.get("loan_id"),
+                collateral_type: r.get("collateral_type"),
+                description: r.get("description"),
+                valuation: r.get("valuation"),
+                denomination: r.get("denomination"),
+                valued_at: r.get("valued_at"),
+            })
+            .collect(),
+    ))
+}

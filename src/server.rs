@@ -85,7 +85,7 @@ pub fn routes(router: axum::Router<AppState>, state: AppState) -> axum::Router<A
             post(handlers::preview_schedule),
         )
         // ── Origination ────────────────────────────────────────────────
-        .route("/v1/applications", post(handlers::create_application))
+        .route("/v1/applications", get(handlers::list_applications).post(handlers::create_application))
         .route(
             "/v1/applications/{id}/approve",
             post(handlers::approve_application),
@@ -119,6 +119,8 @@ pub fn routes(router: axum::Router<AppState>, state: AppState) -> axum::Router<A
         )
         // ── Collections ────────────────────────────────────────────────
         .route("/v1/collections/queue", get(handlers::collections_queue))
+        .route("/v1/schedule-templates", get(handlers::list_schedule_templates))
+        .route("/v1/collateral", get(handlers::list_all_collateral))
         // ── Admin UI (SDUI) + policy admin (§3.6) ───────────────────────
         .route("/v1/admin/ui/{*page}", get(crate::admin_ui::get_admin_ui))
         .route("/v1/admin/overview", get(crate::admin_ui::admin_overview))
@@ -130,6 +132,9 @@ pub fn routes(router: axum::Router<AppState>, state: AppState) -> axum::Router<A
         .route("/v1/admin/loan-products", get(handlers::list_loan_products))
         .route("/v1/admin/loans", get(handlers::list_loans))
         .route("/v1/admin/collections", get(handlers::collections_queue))
+        .route("/v1/admin/schedule-templates", get(handlers::list_schedule_templates))
+        .route("/v1/admin/applications", get(handlers::list_applications))
+        .route("/v1/admin/collateral", get(handlers::list_all_collateral))
         .route(
             "/v1/admin/policy-sets",
             get(sentin8::shield::admin::list_policy_sets::<AppState>),
