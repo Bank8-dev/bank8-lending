@@ -89,6 +89,16 @@ fn text_card(title: &str, body: &str) -> SduiWidget {
     })
 }
 
+fn column(key: &str, label: &str, sortable: bool) -> WidgetDataTableColumn {
+    WidgetDataTableColumn {
+        key: key.into(),
+        label: label.into(),
+        sortable,
+        width: None,
+        format: None,
+    }
+}
+
 fn overview_page() -> AdminUiPage {
     AdminPage::new("Lending Overview")
         .widget(text_card(
@@ -104,6 +114,21 @@ fn products_page() -> AdminUiPage {
             "Products and versions",
             "A lending product pins a versioned schedule template, interest method, day-count convention, allocation order and term bounds. A change creates a new version; live loans keep their opening terms.",
         ))
+        .widget(SduiWidget::DataTable(WidgetDataTable {
+            columns: vec![
+                column("name", "Product", true),
+                column("status", "Status", true),
+                column("ledger_product_id", "Ledger product", false),
+                column("description", "Description", false),
+            ],
+            data_endpoint: "/loan-products".into(),
+            sortable: true,
+            filterable: true,
+            page_size: 50,
+            empty_message: Some("No lending products yet.".into()),
+            row_link: None,
+            row_actions: vec![],
+        }))
         .build()
 }
 
@@ -131,6 +156,25 @@ fn loans_page() -> AdminUiPage {
             "Loan book",
             "Each loan carries its schedule revision, disbursed principal, and arrears. Repayments apply in the product's declared precedence and the split is persisted, so every repayment is explainable after the fact.",
         ))
+        .widget(SduiWidget::DataTable(WidgetDataTable {
+            columns: vec![
+                column("id", "Loan", false),
+                column("customer_id", "Customer", false),
+                column("denomination", "Currency", true),
+                column("commitment", "Commitment", true),
+                column("principal_disbursed", "Disbursed", true),
+                column("annual_rate", "Rate", true),
+                column("term_months", "Term (mo)", true),
+                column("status", "Status", true),
+            ],
+            data_endpoint: "/loans".into(),
+            sortable: true,
+            filterable: true,
+            page_size: 50,
+            empty_message: Some("No loans yet - a loan opens only from an approved application.".into()),
+            row_link: None,
+            row_actions: vec![],
+        }))
         .build()
 }
 
@@ -140,6 +184,23 @@ fn collections_page() -> AdminUiPage {
             "Arrears worklist",
             "Loans in arrears, worst first, with days overdue and outstanding amount. Delinquency state changes emit once per transition, never once per day.",
         ))
+        .widget(SduiWidget::DataTable(WidgetDataTable {
+            columns: vec![
+                column("loan_id", "Loan", false),
+                column("customer_id", "Customer", false),
+                column("state", "Delinquency", true),
+                column("days_overdue", "Days overdue", true),
+                column("arrears_amount", "Arrears", true),
+                column("denomination", "Currency", true),
+            ],
+            data_endpoint: "/collections".into(),
+            sortable: true,
+            filterable: true,
+            page_size: 50,
+            empty_message: Some("No loans in arrears.".into()),
+            row_link: None,
+            row_actions: vec![],
+        }))
         .build()
 }
 
