@@ -10,6 +10,7 @@ pub mod auth;
 pub mod config;
 pub mod domain;
 pub mod errors;
+pub mod event_consumer;
 pub mod handlers;
 pub mod openapi;
 pub mod syndication;
@@ -23,4 +24,5 @@ static OPENAPI_DUMP: fn() -> serde_json::Value = || {
 
 pub mod policy;
 pub mod registration;
+pub mod seed;
 pub mod server;

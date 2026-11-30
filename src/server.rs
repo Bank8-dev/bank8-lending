@@ -51,6 +51,28 @@ pub async fn build_state(core: sentin8::shell::ServiceCore) -> anyhow::Result<Ap
     let membus =
         sentin8::membus::ServiceBus::connect("bank8:lending", &core.config.valkey_url).await;
 
+    // ── Bus client (env-init).
+    //
+    // `service-registration.json` declares `seed_loan_products` on
+    // `sentin8:sys:service:updated`, so the consumer needs a certificate-
+    // presenting Bus client. Retries while the fleet boots; a missing client
+    // would silently disable env-init again, which is the defect this fixes.
+    let bus_client = loop {
+        match sentin8::bus::client::BusClient::for_workload(
+            &config.sentin8_bus_url,
+            &config.sentin8_auth_issuer,
+            "bank8:lending",
+        )
+        .await
+        {
+            Ok(c) => break c,
+            Err(e) => {
+                tracing::debug!(error = %e, "lending bus client: certificate not ready yet");
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+        }
+    };
+
     let state = AppState {
         config,
         pool: core.pool.clone(),
@@ -62,7 +84,12 @@ pub async fn build_state(core: sentin8::shell::ServiceCore) -> anyhow::Result<Ap
             auth_client: Arc::new(core.config.sentin8_auth_client.clone()),
         },
         membus,
+        bus_client,
     };
+
+    // Env-init consumer. Spawned AFTER the state is built so a Bus outage can
+    // never keep the router from binding.
+    crate::event_consumer::spawn(state.pool.clone(), state.bus_client.clone());
 
     Ok(state)
 }

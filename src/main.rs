@@ -21,6 +21,8 @@ mod config;
 mod domain;
 #[allow(dead_code)]
 mod errors;
+#[allow(dead_code)]
+mod event_consumer;
 mod handlers;
 mod openapi;
 #[allow(dead_code)]
@@ -35,6 +37,8 @@ static OPENAPI_DUMP: fn() -> serde_json::Value = || {
 
 pub mod policy;
 mod registration;
+#[allow(dead_code)]
+mod seed;
 mod server;
 
 use utoipa::OpenApi;

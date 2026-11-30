@@ -26,6 +26,9 @@ pub struct LendingConfig {
     pub sentin8_auth_jwks_url: String,
     /// Ledger service base URL - the only place balances move.
     pub sentin8_ledger_url: String,
+    /// Sentin8:Bus base URL - used by the env-init consumer that seeds the
+    /// standard loan products when the service is enabled for a new env.
+    pub sentin8_bus_url: String,
     /// Flow base URL - origination/disbursement/restructure workflows.
     pub sentin8_flow_url: String,
     /// Bus stream families the cycle worker consumes.
@@ -70,6 +73,10 @@ impl LendingConfig {
             sentin8_ledger_url: env::var("SENTIN8_LEDGER_URL").unwrap_or_else(
                 |_| format!("https://{}", cfg.platform_domain("bank8:ledger")),
             ),
+            // Sentin8:Bus - the env-init consumer's transport. Without it the
+            // declared `seed_loan_products` hook has nothing to subscribe on.
+            sentin8_bus_url: env::var("SENTIN8_BUS_URL")
+                .unwrap_or_else(|_| cfg.sentin8_bus_url()),
             sentin8_flow_url: env::var("SENTIN8_FLOW_URL")
                 .unwrap_or_else(|_| "https://sentin8-flow".into()),
             consume_families: env::var("BANK8_LENDING_CONSUME_FAMILIES")

@@ -44,6 +44,8 @@ pub struct AppState {
     pub admin: sentin8::shield::admin::SharedAdminState,
     /// MemBus handle (principles §4.7 - membus → bus → API).
     pub membus: sentin8::membus::ServiceBus,
+    /// Certificate-presenting Bus client - the env-init consumer's transport.
+    pub bus_client: sentin8::bus::client::BusClient,
 }
 
 /// Set the transaction-local RLS tenant context on a connection. MUST be
