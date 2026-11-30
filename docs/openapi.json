@@ -651,6 +651,37 @@
       }
     },
     "/v1/applications": {
+      "get": {
+        "tags": [
+          "lending"
+        ],
+        "summary": "`GET /v1/applications` - list loan applications, newest first.",
+        "description": "Origination was create-only, so a pending application could not be found\nagain from the console - the queue an approver works did not exist.",
+        "operationId": "list_applications",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/LoanApplicationSummary"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing bank8:lending:applications:read scope"
+          }
+        },
+        "security": [
+          {
+            "bank8:lending:applications:read": []
+          }
+        ]
+      },
       "post": {
         "tags": [
           "lending"
@@ -800,6 +831,39 @@
         ]
       }
     },
+    "/v1/collateral": {
+      "get": {
+        "tags": [
+          "lending"
+        ],
+        "summary": "`GET /v1/collateral` - list ALL security registered in this env.",
+        "description": "The existing read is per-loan (`/v1/loans/{id}/collateral`), which cannot\nanswer \"what security do we hold?\" - the question the Collateral page\nexists to answer.",
+        "operationId": "list_all_collateral",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/CollateralResponse"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing bank8:lending:collateral:read scope"
+          }
+        },
+        "security": [
+          {
+            "bank8:lending:collateral:read": []
+          }
+        ]
+      }
+    },
     "/v1/collections/queue": {
       "get": {
         "tags": [
@@ -837,6 +901,8 @@
         "tags": [
           "handlers"
         ],
+        "summary": "`GET /v1/health` - service health payload.",
+        "description": "Carries the binary's build identity (`version`/`build`) so Sentin8:Captain's\nmonitor can populate the VERSION column for this instance. It reports the\nconsuming BINARY's identity, never a shared crate's: captain reads these two\ntop-level keys off this exact response, and a service that omits them shows\nblank in `make status` even while it is healthy and serving traffic.",
         "operationId": "health",
         "responses": {
           "200": {
@@ -844,7 +910,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HealthResponse"
+                  "$ref": "#/components/schemas/LiveHealth"
                 }
               }
             }
@@ -1579,6 +1645,38 @@
         "security": [
           {
             "bank8:lending:loans:write": []
+          }
+        ]
+      }
+    },
+    "/v1/schedule-templates": {
+      "get": {
+        "tags": [
+          "lending"
+        ],
+        "summary": "`GET /v1/schedule-templates` - list schedule templates.",
+        "operationId": "list_schedule_templates",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ScheduleTemplateSummary"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing bank8:lending:schedules:read scope"
+          }
+        },
+        "security": [
+          {
+            "bank8:lending:schedules:read": []
           }
         ]
       }
@@ -2387,15 +2485,89 @@
           "put"
         ]
       },
-      "HealthResponse": {
+      "LiveHealth": {
         "type": "object",
+        "description": "The `GET /v1/health` liveness payload every service returns: the\nstatus string, the serving service's short name, build identity, and\n(when the process tracks them) the count of live connections.\n`service` and `active_connections` stay absent when a service does\nnot set them (e.g. the bus mounts the generic handler).",
         "required": [
-          "status",
-          "service"
+          "status"
         ],
         "properties": {
+          "active_connections": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Live socket count when the traffic counter is mounted."
+          },
+          "build": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Build hash (`sentin8::build_info::build_hash()`)."
+          },
           "service": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The serving service's short name (absent when the generic handler\ndoes not carry one)."
+          },
+          "status": {
+            "type": "string",
+            "description": "Always `ok` on a live instance."
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Build identity id (`sentin8::build_info::id()`)."
+          }
+        }
+      },
+      "LoanApplicationSummary": {
+        "type": "object",
+        "description": "An application in the origination pipeline.",
+        "required": [
+          "id",
+          "customer_id",
+          "loan_product_id",
+          "requested_amount",
+          "requested_term_months",
+          "denomination",
+          "status"
+        ],
+        "properties": {
+          "customer_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "decided_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "denomination": {
             "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "loan_product_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "requested_amount": {
+            "type": "string"
+          },
+          "requested_term_months": {
+            "type": "integer",
+            "format": "int32"
           },
           "status": {
             "type": "string"
@@ -3037,6 +3209,200 @@
           }
         }
       },
+      "RepayRequest": {
+        "type": "object",
+        "description": "Repayment request.",
+        "required": [
+          "amount",
+          "source_account_id"
+        ],
+        "properties": {
+          "amount": {
+            "type": "string"
+          },
+          "reference": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_account_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Customer account the repayment is taken from."
+          }
+        }
+      },
+      "SchedulePeriodResponse": {
+        "type": "object",
+        "description": "A schedule period with its paid state.",
+        "required": [
+          "period_no",
+          "due_date",
+          "principal_due",
+          "interest_due",
+          "fee_due",
+          "principal_paid",
+          "interest_paid",
+          "fee_paid",
+          "status"
+        ],
+        "properties": {
+          "due_date": {
+            "type": "string",
+            "format": "date"
+          },
+          "fee_due": {
+            "type": "string"
+          },
+          "fee_paid": {
+            "type": "string"
+          },
+          "interest_due": {
+            "type": "string"
+          },
+          "interest_paid": {
+            "type": "string"
+          },
+          "period_no": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "principal_due": {
+            "type": "string"
+          },
+          "principal_paid": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "SchedulePreviewPeriod": {
+        "type": "object",
+        "description": "One previewed installment.",
+        "required": [
+          "period_no",
+          "due_date",
+          "principal_due",
+          "interest_due",
+          "fee_due"
+        ],
+        "properties": {
+          "due_date": {
+            "type": "string",
+            "format": "date"
+          },
+          "fee_due": {
+            "type": "string"
+          },
+          "interest_due": {
+            "type": "string"
+          },
+          "period_no": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "principal_due": {
+            "type": "string"
+          }
+        }
+      },
+      "SchedulePreviewRequest": {
+        "type": "object",
+        "description": "Schedule preview request - writes nothing, journals nothing.",
+        "required": [
+          "product_version_id",
+          "principal",
+          "term_months",
+          "start_date"
+        ],
+        "properties": {
+          "denomination": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fee_per_period": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "principal": {
+            "type": "string"
+          },
+          "product_version_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "start_date": {
+            "type": "string",
+            "format": "date"
+          },
+          "term_months": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
+      "SchedulePreviewResponse": {
+        "type": "object",
+        "description": "A schedule preview.",
+        "required": [
+          "principal_total",
+          "interest_total",
+          "fee_total",
+          "closes_to_zero",
+          "periods"
+        ],
+        "properties": {
+          "closes_to_zero": {
+            "type": "boolean"
+          },
+          "fee_total": {
+            "type": "string"
+          },
+          "interest_total": {
+            "type": "string"
+          },
+          "periods": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SchedulePreviewPeriod"
+            }
+          },
+          "principal_total": {
+            "type": "string"
+          }
+        }
+      },
+      "ScheduleTemplateSummary": {
+        "type": "object",
+        "description": "A schedule template with its latest version.",
+        "required": [
+          "id",
+          "name"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "latest_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
       "SduiWidget": {
         "oneOf": [
           {
@@ -3440,176 +3806,6 @@
             }
           }
         ]
-      },
-      "RepayRequest": {
-        "type": "object",
-        "description": "Repayment request.",
-        "required": [
-          "amount",
-          "source_account_id"
-        ],
-        "properties": {
-          "amount": {
-            "type": "string"
-          },
-          "reference": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "source_account_id": {
-            "type": "string",
-            "format": "uuid",
-            "description": "Customer account the repayment is taken from."
-          }
-        }
-      },
-      "SchedulePeriodResponse": {
-        "type": "object",
-        "description": "A schedule period with its paid state.",
-        "required": [
-          "period_no",
-          "due_date",
-          "principal_due",
-          "interest_due",
-          "fee_due",
-          "principal_paid",
-          "interest_paid",
-          "fee_paid",
-          "status"
-        ],
-        "properties": {
-          "due_date": {
-            "type": "string",
-            "format": "date"
-          },
-          "fee_due": {
-            "type": "string"
-          },
-          "fee_paid": {
-            "type": "string"
-          },
-          "interest_due": {
-            "type": "string"
-          },
-          "interest_paid": {
-            "type": "string"
-          },
-          "period_no": {
-            "type": "integer",
-            "format": "int32"
-          },
-          "principal_due": {
-            "type": "string"
-          },
-          "principal_paid": {
-            "type": "string"
-          },
-          "status": {
-            "type": "string"
-          }
-        }
-      },
-      "SchedulePreviewPeriod": {
-        "type": "object",
-        "description": "One previewed installment.",
-        "required": [
-          "period_no",
-          "due_date",
-          "principal_due",
-          "interest_due",
-          "fee_due"
-        ],
-        "properties": {
-          "due_date": {
-            "type": "string",
-            "format": "date"
-          },
-          "fee_due": {
-            "type": "string"
-          },
-          "interest_due": {
-            "type": "string"
-          },
-          "period_no": {
-            "type": "integer",
-            "format": "int32"
-          },
-          "principal_due": {
-            "type": "string"
-          }
-        }
-      },
-      "SchedulePreviewRequest": {
-        "type": "object",
-        "description": "Schedule preview request - writes nothing, journals nothing.",
-        "required": [
-          "product_version_id",
-          "principal",
-          "term_months",
-          "start_date"
-        ],
-        "properties": {
-          "denomination": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "fee_per_period": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "principal": {
-            "type": "string"
-          },
-          "product_version_id": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "start_date": {
-            "type": "string",
-            "format": "date"
-          },
-          "term_months": {
-            "type": "integer",
-            "format": "int32"
-          }
-        }
-      },
-      "SchedulePreviewResponse": {
-        "type": "object",
-        "description": "A schedule preview.",
-        "required": [
-          "principal_total",
-          "interest_total",
-          "fee_total",
-          "closes_to_zero",
-          "periods"
-        ],
-        "properties": {
-          "closes_to_zero": {
-            "type": "boolean"
-          },
-          "fee_total": {
-            "type": "string"
-          },
-          "interest_total": {
-            "type": "string"
-          },
-          "periods": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/SchedulePreviewPeriod"
-            }
-          },
-          "principal_total": {
-            "type": "string"
-          }
-        }
       },
       "TestPolicySetBody": {
         "type": "object",
