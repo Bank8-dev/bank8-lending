@@ -141,6 +141,14 @@ pub fn routes(router: axum::Router<AppState>, state: AppState) -> axum::Router<A
             "/v1/loans/{id}/collateral",
             get(handlers::list_collateral).post(handlers::create_collateral),
         )
+        .route(
+            "/v1/loans/{id}/collateral/{collateral_id}/refresh",
+            post(handlers::refresh_collateral),
+        )
+        .route(
+            "/v1/loans/{id}/collateral/{collateral_id}/lien",
+            post(handlers::register_lien),
+        )
         .route("/v1/loans/{id}/coverage", get(handlers::get_coverage))
         // ── Floating-rate repricing ────────────────────────────────────
         .route(

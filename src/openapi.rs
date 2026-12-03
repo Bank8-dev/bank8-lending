@@ -54,6 +54,8 @@ use crate::handlers;
         handlers::write_off_loan,
         handlers::list_collateral,
         handlers::create_collateral,
+        handlers::refresh_collateral,
+        handlers::register_lien,
         handlers::get_coverage,
         handlers::create_rate_change,
     ),

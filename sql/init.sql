@@ -292,8 +292,43 @@ CREATE TABLE IF NOT EXISTS lending.collateral (
     valuation       NUMERIC(28,10) NOT NULL DEFAULT 0,
     denomination    TEXT NOT NULL,
     valued_at       DATE NOT NULL,
+    -- How the current valuation arrived: 'manual' (an officer typed it) or
+    -- 'feed' (an automated valuation reading landed). A feed-sourced
+    -- valuation may be refreshed; a manual one is replaced only by an
+    -- audited re-valuation, never silently overwritten.
+    refresh_source  TEXT NOT NULL DEFAULT 'manual'
+                    CHECK (refresh_source IN ('manual', 'feed')),
+    -- Lien registration state. A secured card facility may issue only
+    -- against a REGISTERED lien - 'pending' and 'released' block issuance
+    -- (a guard, not a suggestion). The registry reference names the
+    -- external registration record.
+    lien_registration TEXT NOT NULL DEFAULT 'not_applicable'
+                      CHECK (lien_registration IN
+                             ('not_applicable', 'pending', 'registered', 'released')),
+    lien_registry_ref TEXT,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- Schema evolution: the CREATE body above only builds on a fresh database;
+-- an already-provisioned one silently never gains columns from it.
+ALTER TABLE lending.collateral ADD COLUMN IF NOT EXISTS refresh_source
+    TEXT NOT NULL DEFAULT 'manual';
+ALTER TABLE lending.collateral ADD COLUMN IF NOT EXISTS lien_registration
+    TEXT NOT NULL DEFAULT 'not_applicable';
+ALTER TABLE lending.collateral ADD COLUMN IF NOT EXISTS lien_registry_ref TEXT;
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                    WHERE conname = 'collateral_refresh_source_check') THEN
+        ALTER TABLE lending.collateral ADD CONSTRAINT collateral_refresh_source_check
+            CHECK (refresh_source IN ('manual', 'feed'));
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                    WHERE conname = 'collateral_lien_registration_check') THEN
+        ALTER TABLE lending.collateral ADD CONSTRAINT collateral_lien_registration_check
+            CHECK (lien_registration IN
+                   ('not_applicable', 'pending', 'registered', 'released'));
+    END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS idx_lending_collateral_loan
     ON lending.collateral (env_id, loan_id);
 

@@ -194,7 +194,7 @@ erDiagram
 | `delinquency_state` / `delinquency_actions` | Current ageing state and pause/restore actions | env |
 | `restructures` | Reschedule and re-age records with the superseded revision | holder + env |
 | `write_offs` | Write-off and charge-off records with the posting id | holder + env |
-| `collateral` / `guarantors` | Security with valuation and coverage | holder + env |
+| `collateral` / `guarantors` | Security with valuation and coverage; a collateral row carries `refresh_source` (manual / feed) and `lien_registration` (`not_applicable` / `pending` / `registered` / `released`, forward-only, with the registry reference) | holder + env |
 | `rate_changes` | Floating-rate repricing events | env |
 | `lending.outbox` / `lending.audit_journal` | Producer tables | FORCE |
 
@@ -214,7 +214,7 @@ the final period, so the schedule closes exactly.
 | Money | `POST /v1/loans/{id}/disburse`, `POST /v1/loans/{id}/repay`, `POST /v1/loans/{id}/refund-overpayment` | `bank8:lending:loans:write` | `loan:{disbursed,repayment:applied}` |
 | Lifecycle | `POST /v1/loans/{id}/restructure`, `POST /v1/loans/{id}/write-off`, `POST /v1/loans/{id}/charge-off` | `bank8:lending:loans:write` | `loan:{restructured,written_off}` |
 | Collections | `GET /v1/collections/queue`, `POST /v1/loans/{id}/delinquency/pause`, `POST …/resume` | `bank8:lending:collections:read` / `:write` | `loan:delinquent` |
-| Security | `GET/POST /v1/loans/{id}/collateral`, `GET/POST /v1/loans/{id}/guarantors` | `bank8:lending:collateral:read` / `:write` | - |
+| Security | `GET/POST /v1/loans/{id}/collateral`, `POST /v1/loans/{id}/collateral/{cid}/refresh`, `POST /v1/loans/{id}/collateral/{cid}/lien`, `GET/POST /v1/loans/{id}/guarantors` | `bank8:lending:collateral:read` / `:write` | `collateral:{registered,refreshed,lienupdated}` |
 | Internal | `POST /v1/internal/steps/execute` (Flow proxy-back), `POST /v1/internal/schedules/run` (Cron proxy-back: accrual, due, delinquency) | Shield + M2M | `loan:accrued`, `loan:delinquent` |
 | Admin/SDUI | `GET /v1/admin/ui/{page}`, `GET /v1/admin/overview` | `bank8:lending:admin` | - |
 

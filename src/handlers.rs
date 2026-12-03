@@ -2426,6 +2426,14 @@ pub struct CollateralResponse {
     pub valuation: Decimal,
     pub denomination: String,
     pub valued_at: chrono::NaiveDate,
+    /// How the current valuation arrived: 'manual' or 'feed'.
+    pub refresh_source: String,
+    /// Lien registration state: 'not_applicable', 'pending',
+    /// 'registered' or 'released'. A secured card facility issues only
+    /// against 'registered'.
+    pub lien_registration: String,
+    /// The external registry record for a registered/released lien.
+    pub lien_registry_ref: Option<String>,
 }
 
 /// Register security against a loan.
@@ -2438,6 +2446,34 @@ pub struct CreateCollateralRequest {
     #[serde(default)]
     pub denomination: Option<String>,
     pub valued_at: chrono::NaiveDate,
+    /// Initial lien state; defaults to 'not_applicable' (unsecured
+    /// collateral such as a pledge of deposits needs no lien).
+    #[serde(default)]
+    pub lien_registration: Option<String>,
+}
+
+/// A valuation refresh: a new reading for existing collateral. The old
+/// valuation is superseded, never overwritten in place - the response
+/// carries the new state and the previous valuation for audit.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct RefreshCollateralRequest {
+    pub valuation: Decimal,
+    pub valued_at: chrono::NaiveDate,
+    /// 'feed' (an automated valuation reading) or 'manual' (an audited
+    /// re-valuation). A feed reading may be replaced by the next feed
+    /// reading; a manual one only by another manual re-valuation.
+    pub refresh_source: String,
+}
+
+/// Register or release the lien on existing collateral.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct LienRegistrationRequest {
+    /// The target state: 'pending' (application lodged), 'registered'
+    /// (the registry confirmed) or 'released'.
+    pub lien_registration: String,
+    /// The registry reference; required for 'registered' and 'released'.
+    #[serde(default)]
+    pub lien_registry_ref: Option<String>,
 }
 
 /// Security coverage for a loan.
@@ -2450,8 +2486,23 @@ pub struct CoverageResponse {
     pub covered_pct: Decimal,
 }
 
-const COLLATERAL_COLUMNS: &str =
-    "id, loan_id, collateral_type, description, valuation, denomination, valued_at";
+const COLLATERAL_COLUMNS: &str = "id, loan_id, collateral_type, description, valuation, denomination, valued_at, refresh_source, lien_registration, lien_registry_ref";
+
+/// Map a collateral row to the API shape.
+fn row_to_collateral(r: &sqlx::postgres::PgRow) -> CollateralResponse {
+    CollateralResponse {
+        id: r.get("id"),
+        loan_id: r.get("loan_id"),
+        collateral_type: r.get("collateral_type"),
+        description: r.get("description"),
+        valuation: r.get("valuation"),
+        denomination: r.get("denomination"),
+        valued_at: r.get("valued_at"),
+        refresh_source: r.get("refresh_source"),
+        lien_registration: r.get("lien_registration"),
+        lien_registry_ref: r.get("lien_registry_ref"),
+    }
+}
 
 /// `GET /v1/loans/{id}/collateral` - security registered against a loan.
 #[utoipa::path(
@@ -2489,19 +2540,7 @@ pub async fn list_collateral(
     .fetch_all(&mut *conn)
     .await
     .map_err(crate::errors::err_db)?;
-    Ok(Json(
-        rows.iter()
-            .map(|r| CollateralResponse {
-                id: r.get("id"),
-                loan_id: r.get("loan_id"),
-                collateral_type: r.get("collateral_type"),
-                description: r.get("description"),
-                valuation: r.get("valuation"),
-                denomination: r.get("denomination"),
-                valued_at: r.get("valued_at"),
-            })
-            .collect(),
-    ))
+    Ok(Json(rows.iter().map(row_to_collateral).collect()))
 }
 
 /// `POST /v1/loans/{id}/collateral` - register security against a loan.
@@ -2554,10 +2593,28 @@ pub async fn create_collateral(
     };
     let denomination = req.denomination.clone().unwrap_or(loan_denom);
 
+    // The initial lien state must name a known state; an unknown value is
+    // a 422 before any write.
+    let lien_registration = req
+        .lien_registration
+        .as_deref()
+        .unwrap_or("not_applicable")
+        .to_string();
+    if !matches!(
+        lien_registration.as_str(),
+        "not_applicable" | "pending" | "registered" | "released"
+    ) {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("unknown lien_registration: {lien_registration}"),
+        ));
+    }
+
     let row = sqlx::query(&format!(
         r#"INSERT INTO collateral
-             (env_id, loan_id, collateral_type, description, valuation, denomination, valued_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING {COLLATERAL_COLUMNS}"#
+             (env_id, loan_id, collateral_type, description, valuation, denomination, valued_at,
+              refresh_source, lien_registration)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,'manual',$8) RETURNING {COLLATERAL_COLUMNS}"#
     ))
     .bind(a.env_id())
     .bind(id)
@@ -2566,20 +2623,316 @@ pub async fn create_collateral(
     .bind(req.valuation)
     .bind(&denomination)
     .bind(req.valued_at)
+    .bind(&lien_registration)
     .fetch_one(&mut *tx)
     .await
     .map_err(crate::errors::err_db)?;
+    // Outbox-first: the event lands on the SAME transaction as the row.
+    sentin8::bus::outbox::insert_outbox_row(
+        &mut *tx,
+        a.env_id(),
+        "lending",
+        "bank8:lending:collateral:registered",
+        &serde_json::json!({
+            "collateral_id": row.get::<Uuid, _>("id"),
+            "loan_id": id,
+            "collateral_type": req.collateral_type.trim(),
+            "valuation": req.valuation.to_string(),
+            "lien_registration": lien_registration,
+        }),
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "collateral outbox insert failed");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("outbox insert failed: {e}"),
+        )
+    })?;
     tx.commit().await.map_err(crate::errors::err_db)?;
 
-    Ok(Json(CollateralResponse {
-        id: row.get("id"),
-        loan_id: row.get("loan_id"),
-        collateral_type: row.get("collateral_type"),
-        description: row.get("description"),
-        valuation: row.get("valuation"),
-        denomination: row.get("denomination"),
-        valued_at: row.get("valued_at"),
-    }))
+    Ok(Json(row_to_collateral(&row)))
+}
+
+/// `POST /v1/loans/{id}/collateral/{collateral_id}/refresh` - land a new
+/// valuation reading for existing collateral.
+///
+/// The previous valuation is superseded (a new reading is new truth; the
+/// old one is never silently overwritten - the row records the latest
+/// reading and its source, and every reading an officer or a feed lands
+/// is auditable via the event). A feed reading may replace a feed
+/// reading; a manual reading is replaced only by an explicit audited
+/// re-valuation.
+///
+/// # Errors
+/// - `404` when the loan or the collateral row does not exist
+/// - `422` when the valuation is not positive, the source is unknown, or
+///   a feed refresh attempts to replace a manual valuation
+#[utoipa::path(
+    post,
+    path = "/v1/loans/{id}/collateral/{collateral_id}/refresh",
+    params(
+        ("id" = Uuid, Path, description = "Loan id"),
+        ("collateral_id" = Uuid, Path, description = "Collateral id"),
+    ),
+    request_body = RefreshCollateralRequest,
+    responses(
+        (status = 200, body = CollateralResponse),
+        (status = 404, description = "Loan or collateral not found"),
+        (status = 422, description = "Non-positive valuation, unknown source, or feed-over-manual"),
+    ),
+    security(("bank8:lending:collateral:write" = [])),
+    tag = "lending",
+)]
+pub async fn refresh_collateral(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, collateral_id)): Path<(Uuid, Uuid)>,
+    Json(req): Json<RefreshCollateralRequest>,
+) -> Result<Json<CollateralResponse>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:lending:collateral:write"),
+    )
+    .await?;
+
+    if req.valuation <= Decimal::ZERO {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "valuation must be positive".into(),
+        ));
+    }
+    if !matches!(req.refresh_source.as_str(), "manual" | "feed") {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("unknown refresh_source: {}", req.refresh_source),
+        ));
+    }
+
+    let mut tx = state.pool.begin().await.map_err(crate::errors::err_db)?;
+    set_tenant_context(&mut tx, a.env_id()).await;
+    // Lock the row: the previous-valuation capture and the update must be
+    // one window, so two concurrent feed readings cannot interleave.
+    let prior = sqlx::query(&format!(
+        "SELECT {COLLATERAL_COLUMNS} FROM collateral \
+         WHERE id = $1 AND loan_id = $2 AND env_id = $3 FOR UPDATE"
+    ))
+    .bind(collateral_id)
+    .bind(id)
+    .bind(a.env_id())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(crate::errors::err_db)?;
+    let Some(prior) = prior else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "collateral not found for this loan".into(),
+        ));
+    };
+    let prior = row_to_collateral(&prior);
+    // A feed reading may not replace a manual one: the manual figure came
+    // from an audited human decision, and an automated model quietly
+    // overwriting it is the failure mode this guard prevents.
+    if req.refresh_source == "feed" && prior.refresh_source == "manual" {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "a feed reading cannot replace a manual valuation; record an audited re-valuation"
+                .into(),
+        ));
+    }
+
+    let row = sqlx::query(&format!(
+        r#"UPDATE collateral
+              SET valuation = $1, valued_at = $2, refresh_source = $3
+            WHERE id = $4 AND loan_id = $5 AND env_id = $6
+           RETURNING {COLLATERAL_COLUMNS}"#
+    ))
+    .bind(req.valuation)
+    .bind(req.valued_at)
+    .bind(req.refresh_source.trim())
+    .bind(collateral_id)
+    .bind(id)
+    .bind(a.env_id())
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(crate::errors::err_db)?;
+
+    sentin8::bus::outbox::insert_outbox_row(
+        &mut *tx,
+        a.env_id(),
+        "lending",
+        "bank8:lending:collateral:refreshed",
+        &serde_json::json!({
+            "collateral_id": collateral_id,
+            "loan_id": id,
+            "previous_valuation": prior.valuation.to_string(),
+            "new_valuation": req.valuation.to_string(),
+            "refresh_source": req.refresh_source.trim(),
+        }),
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "collateral refresh outbox insert failed");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("outbox insert failed: {e}"),
+        )
+    })?;
+    tx.commit().await.map_err(crate::errors::err_db)?;
+    Ok(Json(row_to_collateral(&row)))
+}
+
+/// `POST /v1/loans/{id}/collateral/{collateral_id}/lien` - advance the lien
+/// registration state.
+///
+/// The registry's state machine: `not_applicable -> pending -> registered
+/// -> released`, with `released` terminal. A secured card facility issues
+/// only against `registered` - the guard downstream consumers rely on.
+///
+/// # Errors
+/// - `404` when the loan or the collateral row does not exist
+/// - `409` when the transition is not legal (e.g. registering an
+///   already-registered lien, releasing a pending one)
+/// - `422` when the target state is unknown, or the registry reference is
+///   missing for `registered`/`released`
+#[utoipa::path(
+    post,
+    path = "/v1/loans/{id}/collateral/{collateral_id}/lien",
+    params(
+        ("id" = Uuid, Path, description = "Loan id"),
+        ("collateral_id" = Uuid, Path, description = "Collateral id"),
+    ),
+    request_body = LienRegistrationRequest,
+    responses(
+        (status = 200, body = CollateralResponse),
+        (status = 404, description = "Loan or collateral not found"),
+        (status = 409, description = "Illegal lien transition"),
+        (status = 422, description = "Unknown state, or missing registry reference"),
+    ),
+    security(("bank8:lending:collateral:write" = [])),
+    tag = "lending",
+)]
+pub async fn register_lien(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, collateral_id)): Path<(Uuid, Uuid)>,
+    Json(req): Json<LienRegistrationRequest>,
+) -> Result<Json<CollateralResponse>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:lending:collateral:write"),
+    )
+    .await?;
+
+    if !matches!(
+        req.lien_registration.as_str(),
+        "pending" | "registered" | "released"
+    ) {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("unknown lien_registration: {}", req.lien_registration),
+        ));
+    }
+    if matches!(req.lien_registration.as_str(), "registered" | "released")
+        && req
+            .lien_registry_ref
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+    {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "registered and released liens require a registry reference".into(),
+        ));
+    }
+
+    let mut tx = state.pool.begin().await.map_err(crate::errors::err_db)?;
+    set_tenant_context(&mut tx, a.env_id()).await;
+    let prior = sqlx::query(&format!(
+        "SELECT {COLLATERAL_COLUMNS} FROM collateral \
+         WHERE id = $1 AND loan_id = $2 AND env_id = $3 FOR UPDATE"
+    ))
+    .bind(collateral_id)
+    .bind(id)
+    .bind(a.env_id())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(crate::errors::err_db)?;
+    let Some(prior) = prior else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "collateral not found for this loan".into(),
+        ));
+    };
+    let prior = row_to_collateral(&prior);
+
+    // The registry state machine: forward-only through pending ->
+    // registered -> released. 'not_applicable' collateral (a deposit
+    // pledge) may enter at pending; anything already terminal refuses.
+    let legal = match (
+        prior.lien_registration.as_str(),
+        req.lien_registration.as_str(),
+    ) {
+        ("not_applicable", "pending") => true,
+        ("pending", "registered") => true,
+        ("registered", "released") => true,
+        _ => false,
+    };
+    if !legal {
+        return Err((
+            StatusCode::CONFLICT,
+            format!(
+                "illegal lien transition: {} -> {}",
+                prior.lien_registration, req.lien_registration
+            ),
+        ));
+    }
+
+    let row = sqlx::query(&format!(
+        r#"UPDATE collateral
+              SET lien_registration = $1, lien_registry_ref = $2
+            WHERE id = $3 AND loan_id = $4 AND env_id = $5
+           RETURNING {COLLATERAL_COLUMNS}"#
+    ))
+    .bind(req.lien_registration.trim())
+    .bind(req.lien_registry_ref.as_deref().map(str::trim))
+    .bind(collateral_id)
+    .bind(id)
+    .bind(a.env_id())
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(crate::errors::err_db)?;
+
+    sentin8::bus::outbox::insert_outbox_row(
+        &mut *tx,
+        a.env_id(),
+        "lending",
+        "bank8:lending:collateral:lienupdated",
+        &serde_json::json!({
+            "collateral_id": collateral_id,
+            "loan_id": id,
+            "previous_state": prior.lien_registration,
+            "new_state": req.lien_registration.trim(),
+            "lien_registry_ref": req.lien_registry_ref,
+        }),
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "lien outbox insert failed");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("outbox insert failed: {e}"),
+        )
+    })?;
+    tx.commit().await.map_err(crate::errors::err_db)?;
+    Ok(Json(row_to_collateral(&row)))
 }
 
 /// `GET /v1/loans/{id}/coverage` - security coverage vs outstanding.
@@ -2985,26 +3338,12 @@ pub async fn list_all_collateral(
     .await?;
     let mut conn = state.pool.begin().await.map_err(crate::errors::err_db)?;
     set_tenant_context(&mut conn, a.env_id()).await;
-    let rows = sqlx::query(
-        "SELECT id, loan_id, collateral_type, description, valuation,
-                denomination, valued_at
-           FROM collateral WHERE env_id = $1 ORDER BY valued_at DESC LIMIT 500",
-    )
+    let rows = sqlx::query(&format!(
+        "SELECT {COLLATERAL_COLUMNS} FROM collateral WHERE env_id = $1 ORDER BY valued_at DESC LIMIT 500",
+    ))
     .bind(a.env_id())
     .fetch_all(&mut *conn)
     .await
     .map_err(crate::errors::err_db)?;
-    Ok(Json(
-        rows.iter()
-            .map(|r| CollateralResponse {
-                id: r.get("id"),
-                loan_id: r.get("loan_id"),
-                collateral_type: r.get("collateral_type"),
-                description: r.get("description"),
-                valuation: r.get("valuation"),
-                denomination: r.get("denomination"),
-                valued_at: r.get("valued_at"),
-            })
-            .collect(),
-    ))
+    Ok(Json(rows.iter().map(row_to_collateral).collect()))
 }

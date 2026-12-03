@@ -68,7 +68,7 @@
 | Delinquency | A loan is delinquent when a scheduled installment is unpaid past its due date plus grace. Delinquency state transitions emit events once per transition, never once per day. |
 | Restructure | Rescheduling replaces future unpaid periods; re-ageing resets the delinquency clock. Both are audited and preserve history - prior schedules are never deleted. |
 | Write-off | A write-off posts the outstanding principal and interest to the bank's write-off accounts and moves the loan to a terminal state. It is not a delete. |
-| Collateral | Coverage is advisory: a loan may proceed under-covered if the product permits it, but the shortfall is recorded. |
+| Collateral | Coverage is advisory: a loan may proceed under-covered if the product permits it, but the shortfall is recorded. Valuations are refreshed, never overwritten in place: a feed reading (an automated valuation model) may replace the previous feed reading, and a manual figure is replaced only by an audited re-valuation. A lien registration advances forward-only (pending -> registered -> released) with the registry reference recorded - a secured card facility issues only against a registered lien. |
 | Tenant isolation | Every row is environment-scoped and row-level-security enforced. |
 
 ### 3.1 Why lending is data, not code

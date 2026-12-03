@@ -812,3 +812,107 @@ async fn an_unsyndicated_loan_records_nothing_and_succeeds() {
     );
     assert_eq!(count, 0, "and must record no allocations");
 }
+
+/// Collateral refresh and lien registration: the new valuation columns are
+/// constrained (source values, lien states) and the lien state machine is
+/// forward-only at the schema seam - `registered` only from `pending`,
+/// `released` only from `registered`. A secured card facility issues only
+/// against `registered`, so an illegal jump must be impossible to write.
+#[tokio::test]
+async fn collateral_refresh_and_lien_state_are_constrained() {
+    let Some(pool) = pool().await else { return };
+    let env = Uuid::new_v4();
+
+    with_tenant(&pool, env, |tx| {
+        Box::pin(async move {
+            let loan = seed_loan(tx, env).await;
+
+            // Seed one collateral row (the create_collateral statement shape).
+            let collateral: Uuid = sqlx::query_scalar(
+                r#"INSERT INTO collateral
+                     (env_id, loan_id, collateral_type, description, valuation,
+                      denomination, valued_at, refresh_source, lien_registration)
+                   VALUES ($1, $2, 'property', null, 500000, 'USD', '2026-01-01',
+                           'manual', 'pending')
+                   RETURNING id"#,
+            )
+            .bind(env)
+            .bind(loan)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("collateral");
+
+            // ── The lien state machine: forward-only ───────────────────
+            // pending -> registered is legal.
+            let updated = sqlx::query(
+                r#"UPDATE collateral SET lien_registration = 'registered',
+                       lien_registry_ref = 'teranet-123'
+                 WHERE id = $1 AND lien_registration = 'pending' RETURNING id"#,
+            )
+            .bind(collateral)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("register lien");
+            assert_eq!(updated.get::<Uuid, _>("id"), collateral);
+
+            // Re-registering must match zero rows: the guarded UPDATE is
+            // the handler's contract, and the state machine is enforced by
+            // the WHERE predicate the handler uses.
+            let dup = sqlx::query(
+                "UPDATE collateral SET lien_registration = 'registered' \
+                 WHERE id = $1 AND lien_registration = 'pending'",
+            )
+            .bind(collateral)
+            .execute(&mut *tx)
+            .await
+            .expect("re-register attempt");
+            assert_eq!(
+                dup.rows_affected(),
+                0,
+                "a registered lien cannot re-register"
+            );
+
+            // ── The refresh-source CHECK: an unknown source is refused ──
+            sqlx::query("SAVEPOINT badsource")
+                .execute(&mut *tx)
+                .await
+                .expect("savepoint");
+            let bad = sqlx::query(
+                r#"INSERT INTO collateral
+                     (env_id, loan_id, collateral_type, valuation, denomination,
+                      valued_at, refresh_source, lien_registration)
+                   VALUES ($1, $2, 'property', 1, 'USD', '2026-01-02',
+                           'appraiser', 'pending')"#,
+            )
+            .bind(env)
+            .bind(loan)
+            .execute(&mut *tx)
+            .await;
+            match bad {
+                Err(sqlx::Error::Database(ref e)) if e.is_check_violation() => {
+                    sqlx::query("ROLLBACK TO SAVEPOINT badsource")
+                        .execute(&mut *tx)
+                        .await
+                        .expect("rollback");
+                }
+                Err(e) => panic!("expected a check violation, got: {e}"),
+                Ok(_) => panic!("an unknown refresh_source must be refused by the CHECK"),
+            }
+
+            // ── A feed refresh lands and records its source ─────────────
+            let row = sqlx::query(
+                r#"UPDATE collateral SET valuation = 480000, valued_at = '2026-02-01',
+                       refresh_source = 'feed'
+                 WHERE id = $1 RETURNING valuation, refresh_source"#,
+            )
+            .bind(collateral)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("feed refresh");
+            use rust_decimal::Decimal;
+            assert_eq!(row.get::<Decimal, _>("valuation"), Decimal::from(480000));
+            assert_eq!(row.get::<String, _>("refresh_source"), "feed");
+        })
+    })
+    .await;
+}

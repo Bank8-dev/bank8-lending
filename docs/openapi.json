@@ -1335,6 +1335,139 @@
         ]
       }
     },
+    "/v1/loans/{id}/collateral/{collateral_id}/lien": {
+      "post": {
+        "tags": [
+          "lending"
+        ],
+        "summary": "`POST /v1/loans/{id}/collateral/{collateral_id}/lien` - advance the lien\nregistration state.",
+        "description": "The registry's state machine: `not_applicable -> pending -> registered\n-> released`, with `released` terminal. A secured card facility issues\nonly against `registered` - the guard downstream consumers rely on.\n\n# Errors\n- `404` when the loan or the collateral row does not exist\n- `409` when the transition is not legal (e.g. registering an\n  already-registered lien, releasing a pending one)\n- `422` when the target state is unknown, or the registry reference is\n  missing for `registered`/`released`",
+        "operationId": "register_lien",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Loan id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "collateral_id",
+            "in": "path",
+            "description": "Collateral id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LienRegistrationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CollateralResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Loan or collateral not found"
+          },
+          "409": {
+            "description": "Illegal lien transition"
+          },
+          "422": {
+            "description": "Unknown state, or missing registry reference"
+          }
+        },
+        "security": [
+          {
+            "bank8:lending:collateral:write": []
+          }
+        ]
+      }
+    },
+    "/v1/loans/{id}/collateral/{collateral_id}/refresh": {
+      "post": {
+        "tags": [
+          "lending"
+        ],
+        "summary": "`POST /v1/loans/{id}/collateral/{collateral_id}/refresh` - land a new\nvaluation reading for existing collateral.",
+        "description": "The previous valuation is superseded (a new reading is new truth; the\nold one is never silently overwritten - the row records the latest\nreading and its source, and every reading an officer or a feed lands\nis auditable via the event). A feed reading may replace a feed\nreading; a manual reading is replaced only by an explicit audited\nre-valuation.\n\n# Errors\n- `404` when the loan or the collateral row does not exist\n- `422` when the valuation is not positive, the source is unknown, or\n  a feed refresh attempts to replace a manual valuation",
+        "operationId": "refresh_collateral",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Loan id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "collateral_id",
+            "in": "path",
+            "description": "Collateral id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RefreshCollateralRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CollateralResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Loan or collateral not found"
+          },
+          "422": {
+            "description": "Non-positive valuation, unknown source, or feed-over-manual"
+          }
+        },
+        "security": [
+          {
+            "bank8:lending:collateral:write": []
+          }
+        ]
+      }
+    },
     "/v1/loans/{id}/coverage": {
       "get": {
         "tags": [
@@ -1986,7 +2119,9 @@
           "collateral_type",
           "valuation",
           "denomination",
-          "valued_at"
+          "valued_at",
+          "refresh_source",
+          "lien_registration"
         ],
         "properties": {
           "collateral_type": {
@@ -2005,9 +2140,24 @@
             "type": "string",
             "format": "uuid"
           },
+          "lien_registration": {
+            "type": "string",
+            "description": "Lien registration state: 'not_applicable', 'pending',\n'registered' or 'released'. A secured card facility issues only\nagainst 'registered'."
+          },
+          "lien_registry_ref": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The external registry record for a registered/released lien."
+          },
           "loan_id": {
             "type": "string",
             "format": "uuid"
+          },
+          "refresh_source": {
+            "type": "string",
+            "description": "How the current valuation arrived: 'manual' or 'feed'."
           },
           "valuation": {
             "type": "string"
@@ -2146,6 +2296,13 @@
               "string",
               "null"
             ]
+          },
+          "lien_registration": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Initial lien state; defaults to 'not_applicable' (unsecured\ncollateral such as a pledge of deposits needs no lien)."
           },
           "valuation": {
             "type": "string"
@@ -2484,6 +2641,26 @@
           "post",
           "put"
         ]
+      },
+      "LienRegistrationRequest": {
+        "type": "object",
+        "description": "Register or release the lien on existing collateral.",
+        "required": [
+          "lien_registration"
+        ],
+        "properties": {
+          "lien_registration": {
+            "type": "string",
+            "description": "The target state: 'pending' (application lodged), 'registered'\n(the registry confirmed) or 'released'."
+          },
+          "lien_registry_ref": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The registry reference; required for 'registered' and 'released'."
+          }
+        }
       },
       "LiveHealth": {
         "type": "object",
@@ -3105,6 +3282,28 @@
           },
           "new_annual_rate": {
             "type": "string"
+          }
+        }
+      },
+      "RefreshCollateralRequest": {
+        "type": "object",
+        "description": "A valuation refresh: a new reading for existing collateral. The old\nvaluation is superseded, never overwritten in place - the response\ncarries the new state and the previous valuation for audit.",
+        "required": [
+          "valuation",
+          "valued_at",
+          "refresh_source"
+        ],
+        "properties": {
+          "refresh_source": {
+            "type": "string",
+            "description": "'feed' (an automated valuation reading) or 'manual' (an audited\nre-valuation). A feed reading may be replaced by the next feed\nreading; a manual one only by another manual re-valuation."
+          },
+          "valuation": {
+            "type": "string"
+          },
+          "valued_at": {
+            "type": "string",
+            "format": "date"
           }
         }
       },
