@@ -65,7 +65,6 @@ const M2M_GRANTS: &[M2mGrant] = &[
         workload: "lending-worker",
         scopes: &["sentin8:bus:consume", "bank8:ledger:postings:write"],
     },
-
     // (design/sentin8-vertical-data-plane-contract.md §VDC.7): the embedded
     // `sentin8-tls` DomainResolver resolves a hostname on a cache miss via Sys
     // `GET /v1/resolve/hostname`, which is Shield-gated on

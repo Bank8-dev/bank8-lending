@@ -70,13 +70,11 @@ impl LendingConfig {
             // `https://bank8-ledger` is not resolvable: every posting fails
             // with "error sending request for url", which surfaces as a 502
             // and reads like ledger being down.
-            sentin8_ledger_url: env::var("SENTIN8_LEDGER_URL").unwrap_or_else(
-                |_| format!("https://{}", cfg.platform_domain("bank8:ledger")),
-            ),
+            sentin8_ledger_url: env::var("SENTIN8_LEDGER_URL")
+                .unwrap_or_else(|_| format!("https://{}", cfg.platform_domain("bank8:ledger"))),
             // Sentin8:Bus - the env-init consumer's transport. Without it the
             // declared `seed_loan_products` hook has nothing to subscribe on.
-            sentin8_bus_url: env::var("SENTIN8_BUS_URL")
-                .unwrap_or_else(|_| cfg.sentin8_bus_url()),
+            sentin8_bus_url: env::var("SENTIN8_BUS_URL").unwrap_or_else(|_| cfg.sentin8_bus_url()),
             sentin8_flow_url: env::var("SENTIN8_FLOW_URL")
                 .unwrap_or_else(|_| "https://sentin8-flow".into()),
             consume_families: env::var("BANK8_LENDING_CONSUME_FAMILIES")

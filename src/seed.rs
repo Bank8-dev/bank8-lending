@@ -130,9 +130,10 @@ pub async fn seed_env(pool: &PgPool, env_id: Uuid) -> anyhow::Result<()> {
             .min_principal
             .parse()
             .expect("seed min_principal must be a decimal literal");
-        let max_principal: Option<rust_decimal::Decimal> = product
-            .max_principal
-            .map(|v| v.parse().expect("seed max_principal must be a decimal literal"));
+        let max_principal: Option<rust_decimal::Decimal> = product.max_principal.map(|v| {
+            v.parse()
+                .expect("seed max_principal must be a decimal literal")
+        });
         sqlx::query(
             r#"INSERT INTO loan_product_versions
                    (env_id, loan_product_id, version, amortization_method,
@@ -171,10 +172,7 @@ pub async fn seed_env(pool: &PgPool, env_id: Uuid) -> anyhow::Result<()> {
 }
 
 /// Handle one `sentin8:sys:service:updated` message.
-pub async fn seed_for_service_event(
-    pool: &PgPool,
-    msg: &sentin8::bus::contracts::Message,
-) {
+pub async fn seed_for_service_event(pool: &PgPool, msg: &sentin8::bus::contracts::Message) {
     if msg.event_type != "sentin8:sys:service:updated" {
         return;
     }

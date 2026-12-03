@@ -110,7 +110,10 @@ async fn seed_creates_loan_products_idempotently() {
     .fetch_one(&mut *tx)
     .await
     .expect("a version 1 row");
-    assert_eq!(row.get::<String, _>("amortization_method"), "equal_installment");
+    assert_eq!(
+        row.get::<String, _>("amortization_method"),
+        "equal_installment"
+    );
     assert_eq!(row.get::<String, _>("interest_method"), "declining_balance");
     assert_eq!(row.get::<String, _>("day_count"), "30_360");
     assert_eq!(
@@ -172,7 +175,8 @@ async fn the_operator_page_query_returns_seeded_products() {
         "the Products page must have something to render"
     );
     assert!(
-        rows.iter().all(|r| r.get::<String, _>("status") == "active"),
+        rows.iter()
+            .all(|r| r.get::<String, _>("status") == "active"),
         "a product nobody can originate is not a seed"
     );
     tx.rollback().await.ok();

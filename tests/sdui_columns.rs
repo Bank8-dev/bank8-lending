@@ -224,7 +224,6 @@ fn assert_columns_resolve(service: &str, admin_ui: &str, handlers: &str) {
     );
 }
 
-
 #[test]
 fn lending_table_columns_match_the_handlers() {
     assert_columns_resolve(
@@ -233,4 +232,3 @@ fn lending_table_columns_match_the_handlers() {
         include_str!("../src/handlers.rs"),
     );
 }
-
