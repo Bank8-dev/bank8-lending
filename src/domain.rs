@@ -74,6 +74,15 @@ pub enum AmortizationMethod {
     EqualInstallment,
     /// Equal principal each period; payment declines.
     EqualPrincipal,
+    /// Revolving: interest-only periods, principal due as a balloon at
+    /// the final period (or on conversion to an amortizing schedule).
+    ///
+    /// A revolving line's availability is `commitment - drawn`, so a
+    /// principal repayment restores what may be drawn again - the
+    /// repayment path handles that; this method only states what is DUE
+    /// each period: interest on the drawn balance, no scheduled principal
+    /// until the balloon.
+    InterestOnly,
 }
 
 impl AmortizationMethod {
@@ -81,6 +90,7 @@ impl AmortizationMethod {
         match s {
             "equal_installment" => Some(Self::EqualInstallment),
             "equal_principal" => Some(Self::EqualPrincipal),
+            "interest_only" => Some(Self::InterestOnly),
             _ => None,
         }
     }
@@ -89,6 +99,7 @@ impl AmortizationMethod {
         match self {
             Self::EqualInstallment => "equal_installment",
             Self::EqualPrincipal => "equal_principal",
+            Self::InterestOnly => "interest_only",
         }
     }
 }
@@ -231,6 +242,95 @@ pub fn generate_schedule(input: &ScheduleInput) -> Result<GeneratedSchedule, Sch
         Decimal::ZERO
     };
 
+    // Interest-only (revolving): every period but the last is interest on
+    // the principal; the last is a balloon that takes the whole principal.
+    // The schedule closes exactly by construction - the balloon IS the
+    // remaining balance - so no annuity arithmetic is needed and no
+    // residual can survive. Interest is computed on the full principal
+    // each period: a revolving schedule's dues are stated against the
+    // drawn balance at generation time, and the repayment path (which
+    // knows the live drawn figure) restores availability on repayment.
+    if input.method == AmortizationMethod::InterestOnly {
+        let mut periods = Vec::with_capacity(periods_count);
+        let mut interest_accum = Decimal::ZERO;
+        let mut fee_accum = Decimal::ZERO;
+        for i in 0..periods_count {
+            let period_no = (i + 1) as i32;
+            let is_last = i + 1 == periods_count;
+            let due_date = add_months_clamped(input.start_date, period_no);
+            let interest_due = match input.interest_method {
+                InterestMethod::Flat => flat_interest_per_period,
+                InterestMethod::DecliningBalance => {
+                    round_to(input.principal * monthly_rate, rounding)
+                }
+            };
+            let principal_due = if is_last {
+                input.principal
+            } else {
+                Decimal::ZERO
+            };
+            interest_accum += interest_due;
+            fee_accum += input.fee_per_period;
+            periods.push(SchedulePeriod {
+                period_no,
+                due_date,
+                principal_due,
+                interest_due,
+                fee_due: input.fee_per_period,
+            });
+        }
+        return Ok(GeneratedSchedule {
+            periods,
+            principal_total: input.principal,
+            interest_total: interest_accum,
+            fee_total: fee_accum,
+            closes_to_zero: true,
+        });
+    }
+
+    // Interest-only (revolving): every period but the last is interest on
+    // the full principal; the last is a balloon that takes the whole
+    // principal. The schedule closes exactly by construction - the
+    // balloon IS the remaining balance - so no annuity arithmetic is
+    // needed and no residual can survive.
+    if input.method == AmortizationMethod::InterestOnly {
+        let mut periods = Vec::with_capacity(periods_count);
+        let mut interest_accum = Decimal::ZERO;
+        let mut fee_accum = Decimal::ZERO;
+        for i in 0..periods_count {
+            let period_no = (i + 1) as i32;
+            let is_last = i + 1 == periods_count;
+            let due_date = add_months_clamped(input.start_date, period_no);
+            let interest_due = match input.interest_method {
+                InterestMethod::Flat => flat_interest_per_period,
+                InterestMethod::DecliningBalance => {
+                    round_to(input.principal * monthly_rate, rounding)
+                }
+            };
+            let principal_due = if is_last {
+                input.principal
+            } else {
+                Decimal::ZERO
+            };
+            interest_accum += interest_due;
+            fee_accum += input.fee_per_period;
+            periods.push(SchedulePeriod {
+                period_no,
+                due_date,
+                principal_due,
+                interest_due,
+                fee_due: input.fee_per_period,
+            });
+        }
+        return Ok(GeneratedSchedule {
+            periods,
+            principal_total: input.principal,
+            interest_total: interest_accum,
+            fee_total: fee_accum,
+            closes_to_zero: true,
+        });
+    }
+
     // The equal-installment payment, computed once and then held constant so
     // the final period can be solved exactly rather than drifting.
     let annuity_payment = if input.method == AmortizationMethod::EqualInstallment {
@@ -307,6 +407,9 @@ pub fn generate_schedule(input: &ScheduleInput) -> Result<GeneratedSchedule, Sch
                     }
                     round_to(p, rounding)
                 }
+                // Unreachable: the interest-only schedule returns early
+                // above (its balloon IS the balance, no annuity math).
+                AmortizationMethod::InterestOnly => Decimal::ZERO,
             }
         };
 
@@ -579,6 +682,66 @@ mod tests {
             assert_eq!(p.principal_due, dec("1000.00"));
             assert_eq!(p.interest_due, Decimal::ZERO);
         }
+    }
+
+    // ── Interest-only (revolving) schedules ───────────────────────────
+
+    #[test]
+    fn interest_only_charges_interest_each_period_and_balloons_the_principal() {
+        let mut input = base_input();
+        input.method = AmortizationMethod::InterestOnly;
+        input.annual_rate = dec("0.12"); // 1% monthly on 12000 = 120.00
+        let s = generate_schedule(&input).expect("schedule");
+
+        assert_eq!(s.periods.len(), 12);
+        assert!(s.closes_to_zero);
+        // Every period but the last is interest-only: no principal due.
+        for p in &s.periods[..11] {
+            assert_eq!(p.principal_due, Decimal::ZERO);
+            assert_eq!(p.interest_due, dec("120.00"));
+        }
+        // The final period is the balloon: the whole principal, plus its
+        // own interest.
+        let last = s.periods.last().expect("last period");
+        assert_eq!(last.principal_due, dec("12000.00"));
+        assert_eq!(last.interest_due, dec("120.00"));
+        // Principal sums to the drawn amount exactly.
+        assert_eq!(s.principal_total, dec("12000.00"));
+        assert_eq!(s.interest_total, dec("1440.00"));
+    }
+
+    #[test]
+    fn interest_only_with_flat_interest_uses_the_flat_figure() {
+        let mut input = base_input();
+        input.method = AmortizationMethod::InterestOnly;
+        input.interest_method = InterestMethod::Flat;
+        input.annual_rate = dec("0.12");
+        let s = generate_schedule(&input).expect("schedule");
+        // Flat interest: the same figure every period, on the original
+        // principal.
+        for p in &s.periods {
+            assert_eq!(p.interest_due, dec("120.00"));
+        }
+        assert_eq!(
+            s.periods.last().expect("last").principal_due,
+            dec("12000.00")
+        );
+    }
+
+    #[test]
+    fn interest_only_zero_rate_is_a_pure_balloon() {
+        let mut input = base_input();
+        input.method = AmortizationMethod::InterestOnly;
+        let s = generate_schedule(&input).expect("schedule");
+        assert_eq!(s.interest_total, Decimal::ZERO);
+        for p in &s.periods[..11] {
+            assert_eq!(p.principal_due, Decimal::ZERO);
+            assert_eq!(p.interest_due, Decimal::ZERO);
+        }
+        assert_eq!(
+            s.periods.last().expect("last").principal_due,
+            dec("12000.00")
+        );
     }
 
     #[test]

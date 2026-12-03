@@ -39,9 +39,12 @@ CREATE TABLE IF NOT EXISTS lending.loan_product_versions (
     loan_product_id          UUID NOT NULL REFERENCES lending.loan_products(id),
     version                  INT NOT NULL,
     schedule_template_version_id UUID,
-    -- `equal_installment` | `equal_principal`
+    -- `equal_installment` | `equal_principal` | `interest_only`
+    -- (`interest_only` = revolving: interest dues each period, principal
+    -- due as a balloon; a principal repayment restores availability).
     amortization_method      TEXT NOT NULL
-        CHECK (amortization_method IN ('equal_installment', 'equal_principal')),
+        CHECK (amortization_method IN
+               ('equal_installment', 'equal_principal', 'interest_only')),
     -- `declining_balance` | `flat`
     interest_method          TEXT NOT NULL DEFAULT 'declining_balance'
         CHECK (interest_method IN ('declining_balance', 'flat')),

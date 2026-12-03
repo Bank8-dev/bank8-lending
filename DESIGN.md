@@ -201,7 +201,13 @@ erDiagram
 **Money precision:** all amounts are `NUMERIC(28,10)`. Rounding is
 applied per period at generation time and the residual is absorbed by
 the final period, so the schedule closes exactly.
-
+**Revolving products (interest-only):** the schedule's periods carry
+interest dues only, with the principal due as a balloon at the final
+period. Availability is `commitment - principal_disbursed`, and a
+principal repayment reduces the drawn figure (restoring availability)
+on an interest-only product - the `availabilityrestored` event carries
+the restored figure. Term products do not restore: their schedule
+amortizes once and the availability stays consumed.
 ## 4. API Surface
 
 | Audience | Routes | Auth gate | Events emitted |

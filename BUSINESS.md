@@ -58,12 +58,12 @@
 
 | Capability | Business rule |
 |---|---|
-| Loan products | A lending product declares a schedule template, interest method, day-count convention, allocation order, and parameter bounds. Changing a product creates a new version; existing loans keep the version they were opened with until migrated. |
+| Loan products | A lending product declares a schedule template, interest method, day-count convention, allocation order, and parameter bounds. Changing a product creates a new version; existing loans keep the version they were opened with until migrated. The amortization method may be equal-installment, equal-principal, or interest-only (revolving: interest dues each period, principal due as a balloon). |
 | Schedule templates | A template is versioned and simulatable. A preview writes nothing and is journaled, so a product decision has an evidence trail before it reaches a customer. |
 | Origination | An application moves draft → submitted → approved or rejected. Approval requires an audited actor. A loan can only be opened from an approved application, and opening it creates and binds a ledger account in the same flow. |
 | Schedule generation | A schedule must amortize exactly: the sum of principal installments equals the disbursed principal, and the final period closes the balance to zero within the currency's scale. A schedule that does not close is rejected, never corrected by a rounding plug. |
 | Disbursement | Disbursement is a ledger posting. A partially disbursed loan reports remaining commitment; a tranche disbursement cannot exceed it. |
-| Repayment | A repayment applies in the product's declared precedence. Overpayment produces a credit balance rather than a silent excess; the excess is refundable. |
+| Repayment | A repayment applies in the product's declared precedence. Overpayment produces a credit balance rather than a silent excess; the excess is refundable. On a revolving (interest-only) product, a principal repayment restores availability: the drawn figure falls and the same commitment may be drawn again. |
 | Accrual | Interest accrues daily to an accrual address and is applied to the account at the cycle boundary. Accrual is idempotent per (loan, date) - a cron retry never double-accrues. |
 | Delinquency | A loan is delinquent when a scheduled installment is unpaid past its due date plus grace. Delinquency state transitions emit events once per transition, never once per day. |
 | Restructure | Rescheduling replaces future unpaid periods; re-ageing resets the delinquency clock. Both are audited and preserve history - prior schedules are never deleted. |

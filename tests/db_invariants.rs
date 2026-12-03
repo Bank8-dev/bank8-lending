@@ -985,3 +985,76 @@ async fn commitment_reduction_floors_at_outstanding_principal() {
     })
     .await;
 }
+
+/// The revolving restoration (ABC-3): on an interest_only product, a
+/// principal repayment reduces `principal_disbursed`, so availability
+/// (commitment - drawn) comes back and the same commitment may be drawn
+/// again. The guarded UPDATE is the handler's exact contract, including
+/// the floor: the drawn figure can never go below what was repaid.
+#[tokio::test]
+async fn revolving_repayment_restores_availability() {
+    let Some(pool) = pool().await else { return };
+    let env = Uuid::new_v4();
+
+    with_tenant(&pool, env, |tx| {
+        Box::pin(async move {
+            let loan = seed_loan(tx, env).await;
+            // Draw 4000 of the 10000 commitment (the disburse path's
+            // availability figure): availability = 6000.
+            sqlx::query(
+                "UPDATE loans SET principal_disbursed = 4000, status = 'disbursed' \
+                 WHERE id = $1 AND env_id = $2",
+            )
+            .bind(loan)
+            .bind(env)
+            .execute(&mut *tx)
+            .await
+            .expect("draw");
+
+            // A principal repayment of 1500 restores 1500 of availability
+            // (the handler's guarded UPDATE, verbatim).
+            let restored = sqlx::query(
+                r#"UPDATE loans
+                      SET principal_disbursed = principal_disbursed - $2
+                    WHERE id = $1 AND env_id = $3
+                      AND principal_disbursed >= $2
+                   RETURNING commitment, principal_disbursed"#,
+            )
+            .bind(loan)
+            .bind(rust_decimal::Decimal::from(1500))
+            .bind(env)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("restore");
+            let commitment: rust_decimal::Decimal = restored.get("commitment");
+            let drawn: rust_decimal::Decimal = restored.get("principal_disbursed");
+            assert_eq!(drawn, rust_decimal::Decimal::from(2500));
+            assert_eq!(
+                commitment - drawn,
+                rust_decimal::Decimal::from(7500),
+                "availability restored: 10000 - 2500"
+            );
+
+            // The floor guard: a repayment larger than the drawn figure
+            // matches zero rows (the drawn balance can never go negative).
+            let over = sqlx::query(
+                r#"UPDATE loans
+                      SET principal_disbursed = principal_disbursed - $2
+                    WHERE id = $1 AND env_id = $3
+                      AND principal_disbursed >= $2"#,
+            )
+            .bind(loan)
+            .bind(rust_decimal::Decimal::from(999999))
+            .bind(env)
+            .execute(&mut *tx)
+            .await
+            .expect("over-repay attempt");
+            assert_eq!(
+                over.rows_affected(),
+                0,
+                "a repayment beyond the drawn figure must not underflow availability"
+            );
+        })
+    })
+    .await;
+}

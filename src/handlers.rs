@@ -305,7 +305,7 @@ pub async fn create_loan_product_version(
     let method = AmortizationMethod::from_str(req.amortization_method.trim()).ok_or((
         StatusCode::UNPROCESSABLE_ENTITY,
         format!(
-            "amortization_method must be equal_installment|equal_principal, got {}",
+            "amortization_method must be equal_installment|equal_principal|interest_only, got {}",
             req.amortization_method
         ),
     ))?;
@@ -1891,6 +1891,62 @@ pub async fn repay_loan(
         .execute(&mut *tx)
         .await
         .map_err(crate::errors::err_db)?;
+    }
+
+    // ── Revolving restoration (ABC-3) ─────────────────────────────────
+    // On a revolving (interest_only) product, a principal repayment
+    // restores availability: availability is commitment - drawn, so the
+    // drawn figure goes DOWN by the principal repaid and the same
+    // commitment may be drawn again. A term product does NOT restore -
+    // its schedule amortizes once and the availability stays consumed.
+    if allocation.principal > Decimal::ZERO {
+        let method: Option<String> = sqlx::query_scalar(
+            r#"SELECT v.amortization_method
+                 FROM loans l
+                 JOIN loan_product_versions v ON v.id = l.loan_product_version_id
+                WHERE l.id = $1 AND l.env_id = $2"#,
+        )
+        .bind(id)
+        .bind(a.env_id())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(crate::errors::err_db)?;
+        if method.as_deref() == Some("interest_only") {
+            let restored = sqlx::query(
+                r#"UPDATE loans
+                      SET principal_disbursed = principal_disbursed - $2
+                    WHERE id = $1 AND env_id = $3
+                      AND principal_disbursed >= $2
+                   RETURNING commitment, principal_disbursed"#,
+            )
+            .bind(id)
+            .bind(allocation.principal)
+            .bind(a.env_id())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(crate::errors::err_db)?;
+            let commitment: Decimal = restored.get("commitment");
+            let drawn: Decimal = restored.get("principal_disbursed");
+            sentin8::bus::outbox::insert_outbox_row(
+                &mut *tx,
+                a.env_id(),
+                "lending",
+                "bank8:lending:loan:availabilityrestored",
+                &serde_json::json!({
+                    "loan_id": id,
+                    "principal_repaid": allocation.principal.to_string(),
+                    "available": (commitment - drawn).to_string(),
+                }),
+            )
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "availability outbox insert failed");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("outbox insert failed: {e}"),
+                )
+            })?;
+        }
     }
 
     tx.commit().await.map_err(crate::errors::err_db)?;
