@@ -52,6 +52,7 @@ use crate::handlers;
         handlers::get_loan_arrears,
         handlers::collections_queue,
         handlers::write_off_loan,
+        handlers::reduce_commitment,
         handlers::list_collateral,
         handlers::create_collateral,
         handlers::refresh_collateral,

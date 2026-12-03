@@ -136,6 +136,10 @@ pub fn routes(router: axum::Router<AppState>, state: AppState) -> axum::Router<A
         .route("/v1/loans/{id}/disburse", post(handlers::disburse_loan))
         .route("/v1/loans/{id}/repay", post(handlers::repay_loan))
         .route("/v1/loans/{id}/write-off", post(handlers::write_off_loan))
+        .route(
+            "/v1/loans/{id}/reduce-commitment",
+            post(handlers::reduce_commitment),
+        )
         // ── Collateral and coverage ────────────────────────────────────
         .route(
             "/v1/loans/{id}/collateral",

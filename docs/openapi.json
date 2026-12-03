@@ -1623,6 +1623,64 @@
         ]
       }
     },
+    "/v1/loans/{id}/reduce-commitment": {
+      "post": {
+        "tags": [
+          "lending"
+        ],
+        "summary": "`POST /v1/loans/{id}/reduce-commitment` - lower the remaining commitment.",
+        "description": "The reduction is a lending mutation and an audited one: the actor,\nreason and notice are recorded, the event carries the before/after\nfigures, and the guard refuses a reduction below the outstanding\nbalance (the freeze right limits future draws, it cannot retroactively\nshrink money already advanced).\n\n# Errors\n- `404` when the loan does not exist\n- `409` when the loan is in a terminal state, or the new commitment\n  is below the outstanding principal\n- `422` when the reason is missing or the new commitment is not lower",
+        "operationId": "reduce_commitment",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Loan id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReduceCommitmentRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoanResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Loan not found"
+          },
+          "409": {
+            "description": "Loan terminal, or new commitment below outstanding"
+          },
+          "422": {
+            "description": "Missing reason, or commitment not lowered"
+          }
+        },
+        "security": [
+          {
+            "bank8:lending:loans:write": []
+          }
+        ]
+      }
+    },
     "/v1/loans/{id}/repay": {
       "post": {
         "tags": [
@@ -3281,6 +3339,31 @@
             "format": "uuid"
           },
           "new_annual_rate": {
+            "type": "string"
+          }
+        }
+      },
+      "ReduceCommitmentRequest": {
+        "type": "object",
+        "description": "A commitment reduction: the contractual freeze right, exercised.\n\nA reduction lowers the facility's remaining commitment (the amount a\nborrower may still draw). It moves no money - outstanding balances are\nuntouched; it limits future draws. The reason is mandatory and the\nnotice period is recorded, because the agreement drafts this as a\nnoticed contractual right, and an unexplained silent reduction is not\nexercisable.",
+        "required": [
+          "reason",
+          "new_commitment"
+        ],
+        "properties": {
+          "new_commitment": {
+            "type": "string",
+            "description": "The new, lower commitment (not a delta)."
+          },
+          "notice_days": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Calendar days of notice the agreement requires before the reduced\ncommitment takes effect."
+          },
+          "reason": {
             "type": "string"
           }
         }

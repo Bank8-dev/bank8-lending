@@ -212,7 +212,7 @@ the final period, so the schedule closes exactly.
 | Loans | `GET/POST /v1/loans`, `GET /v1/loans/{id}`, `GET …/{id}/schedule`, `GET …/{id}/transactions`, `GET …/{id}/arrears` | `bank8:lending:loans:read` / `:write` | `loan:opened` |
 | Schedule | `POST /v1/loans/schedule/preview`, `POST /v1/loans/{id}/schedule/regenerate` | `bank8:lending:schedules:write` | `schedule:regenerated` |
 | Money | `POST /v1/loans/{id}/disburse`, `POST /v1/loans/{id}/repay`, `POST /v1/loans/{id}/refund-overpayment` | `bank8:lending:loans:write` | `loan:{disbursed,repayment:applied}` |
-| Lifecycle | `POST /v1/loans/{id}/restructure`, `POST /v1/loans/{id}/write-off`, `POST /v1/loans/{id}/charge-off` | `bank8:lending:loans:write` | `loan:{restructured,written_off}` |
+| Lifecycle | `POST /v1/loans/{id}/restructure`, `POST /v1/loans/{id}/write-off`, `POST /v1/loans/{id}/charge-off`, `POST /v1/loans/{id}/reduce-commitment` | `bank8:lending:loans:write` | `loan:{restructured,written_off,commitmentreduced}` |
 | Collections | `GET /v1/collections/queue`, `POST /v1/loans/{id}/delinquency/pause`, `POST …/resume` | `bank8:lending:collections:read` / `:write` | `loan:delinquent` |
 | Security | `GET/POST /v1/loans/{id}/collateral`, `POST /v1/loans/{id}/collateral/{cid}/refresh`, `POST /v1/loans/{id}/collateral/{cid}/lien`, `GET/POST /v1/loans/{id}/guarantors` | `bank8:lending:collateral:read` / `:write` | `collateral:{registered,refreshed,lienupdated}` |
 | Internal | `POST /v1/internal/steps/execute` (Flow proxy-back), `POST /v1/internal/schedules/run` (Cron proxy-back: accrual, due, delinquency) | Shield + M2M | `loan:accrued`, `loan:delinquent` |

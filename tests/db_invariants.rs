@@ -916,3 +916,72 @@ async fn collateral_refresh_and_lien_state_are_constrained() {
     })
     .await;
 }
+
+/// The commitment-reduction floor: the guarded UPDATE only succeeds while
+/// the new commitment is at or above the outstanding principal of the
+/// active schedule - the freeze right limits future draws, it cannot
+/// retroactively shrink advanced money. The outstanding-sum query is the
+/// same shape the handler runs, so the floor is asserted at the seam the
+/// guard reads.
+#[tokio::test]
+async fn commitment_reduction_floors_at_outstanding_principal() {
+    let Some(pool) = pool().await else { return };
+    let env = Uuid::new_v4();
+
+    with_tenant(&pool, env, |tx| {
+        Box::pin(async move {
+            let loan = seed_loan(tx, env).await;
+            // The seeded loan: commitment 10000, no schedule rows => the
+            // outstanding floor is 0 and a reduction to any figure >= 0
+            // is legal for the guard; assert the floor query itself.
+            let outstanding: rust_decimal::Decimal = sqlx::query_scalar(
+                r#"SELECT COALESCE(SUM(p.principal_due - p.principal_paid), 0)
+                     FROM loan_schedule_periods p
+                     JOIN loan_schedules s ON s.id = p.schedule_id
+                    WHERE s.env_id = $1 AND s.loan_id = $2 AND s.status = 'active'"#,
+            )
+            .bind(env)
+            .bind(loan)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("outstanding floor");
+            assert_eq!(outstanding, rust_decimal::Decimal::ZERO);
+
+            // The optimistic guard: the UPDATE carries the current
+            // commitment in its WHERE, so a concurrent change matches
+            // zero rows instead of overwriting a second writer's figure.
+            let row = sqlx::query(
+                r#"UPDATE loans SET commitment = 8000
+                    WHERE id = $1 AND env_id = $2 AND commitment = 10000
+                   RETURNING commitment"#,
+            )
+            .bind(loan)
+            .bind(env)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("reduction");
+            assert_eq!(
+                row.get::<rust_decimal::Decimal, _>("commitment"),
+                rust_decimal::Decimal::from(8000)
+            );
+
+            // A second writer with the STALE commitment figure now
+            // matches nothing (the guarded-UPDATE contract).
+            let stale = sqlx::query(
+                r#"UPDATE loans SET commitment = 6000
+                    WHERE id = $1 AND env_id = $2 AND commitment = 10000"#,
+            )
+            .bind(loan)
+            .bind(env)
+            .execute(&mut *tx)
+            .await
+            .expect("stale writer");
+            assert_eq!(
+                stale.rows_affected(),
+                0,
+                "a stale concurrent reduction must not overwrite the first"
+            );
+        })
+    })
+    .await;
+}

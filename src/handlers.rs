@@ -2215,6 +2215,170 @@ pub struct WriteOffRequest {
     pub kind: Option<String>,
 }
 
+/// A commitment reduction: the contractual freeze right, exercised.
+///
+/// A reduction lowers the facility's remaining commitment (the amount a
+/// borrower may still draw). It moves no money - outstanding balances are
+/// untouched; it limits future draws. The reason is mandatory and the
+/// notice period is recorded, because the agreement drafts this as a
+/// noticed contractual right, and an unexplained silent reduction is not
+/// exercisable.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ReduceCommitmentRequest {
+    pub reason: String,
+    /// The new, lower commitment (not a delta).
+    pub new_commitment: Decimal,
+    /// Calendar days of notice the agreement requires before the reduced
+    /// commitment takes effect.
+    #[serde(default)]
+    pub notice_days: Option<i64>,
+}
+
+/// `POST /v1/loans/{id}/reduce-commitment` - lower the remaining commitment.
+///
+/// The reduction is a lending mutation and an audited one: the actor,
+/// reason and notice are recorded, the event carries the before/after
+/// figures, and the guard refuses a reduction below the outstanding
+/// balance (the freeze right limits future draws, it cannot retroactively
+/// shrink money already advanced).
+///
+/// # Errors
+/// - `404` when the loan does not exist
+/// - `409` when the loan is in a terminal state, or the new commitment
+///   is below the outstanding principal
+/// - `422` when the reason is missing or the new commitment is not lower
+#[utoipa::path(
+    post,
+    path = "/v1/loans/{id}/reduce-commitment",
+    params(("id" = Uuid, Path, description = "Loan id")),
+    request_body = ReduceCommitmentRequest,
+    responses(
+        (status = 200, body = LoanResponse),
+        (status = 404, description = "Loan not found"),
+        (status = 409, description = "Loan terminal, or new commitment below outstanding"),
+        (status = 422, description = "Missing reason, or commitment not lowered"),
+    ),
+    security(("bank8:lending:loans:write" = [])),
+    tag = "lending",
+)]
+pub async fn reduce_commitment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(req): Json<ReduceCommitmentRequest>,
+) -> Result<Json<LoanResponse>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:lending:loans:write"),
+    )
+    .await?;
+
+    if req.reason.trim().is_empty() {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "reason is required for a commitment reduction".into(),
+        ));
+    }
+    if req.new_commitment < Decimal::ZERO {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "new commitment must not be negative".into(),
+        ));
+    }
+
+    let mut tx = state.pool.begin().await.map_err(crate::errors::err_db)?;
+    set_tenant_context(&mut tx, a.env_id()).await;
+    let loan = sqlx::query(&format!(
+        "SELECT {LOAN_COLUMNS} FROM loans WHERE id = $1 AND env_id = $2 FOR UPDATE"
+    ))
+    .bind(id)
+    .bind(a.env_id())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(crate::errors::err_db)?
+    .ok_or((StatusCode::NOT_FOUND, "loan not found".into()))?;
+    let current: Decimal = loan.get("commitment");
+    let status: String = loan.get("status");
+    if matches!(status.as_str(), "written_off" | "closed" | "cancelled") {
+        return Err((StatusCode::CONFLICT, format!("loan is already '{status}'")));
+    }
+    if req.new_commitment >= current {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "a reduction must lower the commitment: current {current}, requested {}",
+                req.new_commitment
+            ),
+        ));
+    }
+
+    // The freeze right limits future draws; it cannot retroactively
+    // shrink money already advanced. Outstanding principal from the
+    // active schedule is the floor.
+    let outstanding: Decimal = sqlx::query_scalar(
+        r#"SELECT COALESCE(SUM(p.principal_due - p.principal_paid), 0)
+             FROM loan_schedule_periods p
+             JOIN loan_schedules s ON s.id = p.schedule_id
+            WHERE s.env_id = $1 AND s.loan_id = $2 AND s.status = 'active'"#,
+    )
+    .bind(a.env_id())
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(crate::errors::err_db)?;
+    if req.new_commitment < outstanding {
+        return Err((
+            StatusCode::CONFLICT,
+            format!(
+                "new commitment {} is below the outstanding principal {outstanding}; \
+                 the freeze right limits future draws, not advanced money",
+                req.new_commitment
+            ),
+        ));
+    }
+
+    let row = sqlx::query(&format!(
+        r#"UPDATE loans SET commitment = $1
+            WHERE id = $2 AND env_id = $3 AND commitment = $4
+           RETURNING {LOAN_COLUMNS}"#
+    ))
+    .bind(req.new_commitment)
+    .bind(id)
+    .bind(a.env_id())
+    .bind(current)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(crate::errors::err_db)?;
+
+    sentin8::bus::outbox::insert_outbox_row(
+        &mut *tx,
+        a.env_id(),
+        "lending",
+        "bank8:lending:loan:commitmentreduced",
+        &serde_json::json!({
+            "loan_id": id,
+            "previous_commitment": current.to_string(),
+            "new_commitment": req.new_commitment.to_string(),
+            "reason": req.reason.trim(),
+            "notice_days": req.notice_days,
+        }),
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "commitment reduction outbox insert failed");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("outbox insert failed: {e}"),
+        )
+    })?;
+    tx.commit().await.map_err(crate::errors::err_db)?;
+
+    Ok(Json(row_to_loan(&row)))
+}
+
 /// `POST /v1/loans/{id}/write-off` - recognise the loss and terminally close.
 #[utoipa::path(
     post,
