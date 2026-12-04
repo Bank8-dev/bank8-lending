@@ -1,0 +1,450 @@
+// SPDX-FileCopyrightText: Copyright Logically Magic Inc. <hello@logicallymagic.com>
+// SPDX-FileCopyrightText: Copyright Hamid Jahanzad <Hamid@Jahanzad.com>
+// SPDX-FileCopyrightText: Copyright Contributors to the Bank8:Lending
+// SPDX-License-Identifier: Apache-2.0
+
+//! Contract tests for the borrowing-base surface: the wire shapes, the
+//! decision path independent of I/O, and the request bodies the customer
+//! app actually sends.
+//!
+//! Why this suite exists separately from `http_contract.rs`: that one
+//! proves the transport (routing, auth gate, 404s) using routes that need
+//! no state. These prove the CONTRACT a client codes against - the field
+//! names, the money-as-string rule, and the fact that optional fields are
+//! genuinely optional on the way in. A rename that silently breaks the
+//! eBank app shows up here, not as an empty card on a device.
+//!
+//! Three concerns, in order:
+//!
+//! 1. **Requests decode leniently.** The app omits `merchant`, `card_id`,
+//!    `cap` and `allow_partial`; every one of those must default rather
+//!    than reject the whole purchase.
+//! 2. **Responses encode money as a string.** A client that receives
+//!    money as a JSON number loses precision at the language boundary -
+//!    the one thing a money API must never do.
+//! 3. **The decision path is drivable without a database.** The handler
+//!    delegates to `decide_for`, so frozen state, the waterfall and
+//!    partial behaviour are asserted here rather than only through SQL.
+
+use axum::http::StatusCode;
+use bank8_lending_server::borrowing_base::{
+    decide_authorization, ComputedCertificate, Decision, Tranche,
+};
+use bank8_lending_server::handlers::borrowing_base::{
+    decide_for, tranches_for, validate_policy, validate_reading, AuthorisationRequest,
+    CertificateResponse, LtvEntryBody, LtvPolicyBody, OpenLineRequest, SweepSettingUpdate,
+    ValuationRequest, GRACE_TRANCHE,
+};
+use rust_decimal::Decimal;
+use uuid::Uuid;
+
+fn dec(s: &str) -> Decimal {
+    s.parse().expect("decimal literal")
+}
+
+fn certificate(available: &str) -> ComputedCertificate {
+    let available = dec(available);
+    ComputedCertificate {
+        collateral_total: available * dec("2"),
+        lendable: available,
+        credit_limit: available,
+        drawn: Decimal::ZERO,
+        held: Decimal::ZERO,
+        available,
+        rows: Vec::new(),
+    }
+}
+
+// ── Requests decode leniently ────────────────────────────────────────────
+
+#[test]
+fn an_authorisation_without_optional_fields_decodes() {
+    // The eBank app sends exactly these three fields. A `merchant` the app
+    // does not know about, and `allow_partial` for a product with no
+    // partial mode, must both default rather than reject the purchase.
+    let json = serde_json::json!({
+        "line_id": Uuid::nil(),
+        "external_ref": "auth-1",
+        "amount": "42.50"
+    });
+    let req: AuthorisationRequest =
+        serde_json::from_value(json).expect("a minimal authorization must decode");
+    assert_eq!(req.external_ref, "auth-1");
+    assert_eq!(req.amount, dec("42.50"));
+    assert!(req.merchant.is_none(), "merchant defaults to absent");
+    assert!(!req.allow_partial, "partial defaults to false, not true");
+}
+
+#[test]
+fn money_in_a_request_decodes_from_a_string() {
+    // Money crosses the wire as a string in BOTH directions. A JSON number
+    // would be a float in most clients, and a float is not money.
+    let json = serde_json::json!({
+        "line_id": Uuid::nil(),
+        "external_ref": "auth-2",
+        "amount": "0.10"
+    });
+    let req: AuthorisationRequest = serde_json::from_value(json).expect("decode");
+    assert_eq!(
+        req.amount,
+        dec("0.10"),
+        "the tenth of a cent survives - no float rounding"
+    );
+}
+
+#[test]
+fn a_malformed_amount_is_refused_rather_than_defaulted() {
+    // A missing amount must NOT silently become zero: a zero-amount
+    // authorization would decline and the customer would see a refused
+    // purchase with no explanation.
+    let json = serde_json::json!({
+        "line_id": Uuid::nil(),
+        "external_ref": "auth-3"
+    });
+    assert!(
+        serde_json::from_value::<AuthorisationRequest>(json).is_err(),
+        "amount is required"
+    );
+}
+
+#[test]
+fn opening_a_line_without_a_card_decodes() {
+    let json = serde_json::json!({
+        "customer_id": Uuid::nil(),
+        "denomination": "CAD"
+    });
+    let req: OpenLineRequest = serde_json::from_value(json).expect("decode");
+    assert!(req.card_id.is_none(), "a line may open before its card");
+    assert_eq!(req.denomination, "CAD");
+}
+
+#[test]
+fn a_valuation_without_a_confidence_band_decodes() {
+    // A feed that reports only a point estimate still lands; the engine
+    // decides what to do with a reading that has no confidence band.
+    let json = serde_json::json!({
+        "source_kind": "securities",
+        "source_ref": "acct-1",
+        "value": "15000.00",
+        "observed_at": "2026-12-04T10:00:00Z"
+    });
+    let req: ValuationRequest = serde_json::from_value(json).expect("decode");
+    assert_eq!(req.value, dec("15000.00"));
+    assert!(req.confidence_low.is_none());
+}
+
+#[test]
+fn a_sweep_toggle_without_a_cap_decodes() {
+    let json = serde_json::json!({ "enabled": true });
+    let req: SweepSettingUpdate = serde_json::from_value(json).expect("decode");
+    assert!(req.enabled);
+    assert!(
+        req.cap.is_none(),
+        "no cap means the whole source participates"
+    );
+}
+
+#[test]
+fn a_policy_body_defaults_the_stale_window() {
+    // An operator authoring a ladder should not have to remember the
+    // staleness field; the default is the documented one.
+    let json = serde_json::json!({
+        "entries": [{"class": "securities", "ltv": "0.5"}],
+        "combined_ceiling": "0.5"
+    });
+    let body: LtvPolicyBody = serde_json::from_value(json).expect("decode");
+    assert_eq!(body.stale_after_hours, 24, "the documented default");
+    assert!(body.entries[0].cap_pct.is_none());
+}
+
+// ── Responses encode money as a string ───────────────────────────────────
+
+#[test]
+fn a_certificate_encodes_every_amount_as_a_string() {
+    let cert = CertificateResponse {
+        id: Uuid::nil(),
+        line_id: Uuid::nil(),
+        as_of: chrono::NaiveDate::from_ymd_opt(2026, 12, 4).expect("date"),
+        credit_limit: dec("12345.67"),
+        drawn: dec("1000.01"),
+        held: dec("500.50"),
+        available: dec("10845.16"),
+        rows: serde_json::json!([]),
+    };
+    let json = serde_json::to_value(&cert).expect("encode");
+
+    for field in ["credit_limit", "drawn", "held", "available"] {
+        assert!(
+            json[field].is_string(),
+            "{field} must cross the wire as a string, got {}",
+            json[field]
+        );
+    }
+    assert_eq!(json["credit_limit"], "12345.67");
+    assert_eq!(json["available"], "10845.16");
+    // The date is an ISO date, not a timestamp: a certificate is per-day.
+    assert_eq!(json["as_of"], "2026-12-04");
+}
+
+#[test]
+fn a_certificate_keeps_trailing_precision_as_a_string() {
+    // The failure this pins: `1.10` becoming `1.1` on the wire, or
+    // `0.10` becoming `0.10000000000000001`. As a string both survive.
+    let cert = CertificateResponse {
+        id: Uuid::nil(),
+        line_id: Uuid::nil(),
+        as_of: chrono::NaiveDate::from_ymd_opt(2026, 12, 4).expect("date"),
+        credit_limit: dec("0.10"),
+        drawn: Decimal::ZERO,
+        held: Decimal::ZERO,
+        available: dec("1.10"),
+        rows: serde_json::json!([]),
+    };
+    let json = serde_json::to_value(&cert).expect("encode");
+    assert_eq!(json["credit_limit"], "0.10");
+    assert_eq!(json["available"], "1.10");
+}
+
+// ── The waterfall is a fixed, testable shape ─────────────────────────────
+
+#[test]
+fn the_waterfall_is_grace_then_collateral() {
+    // The ORDER is the commercial behaviour: grace (uncollateralised)
+    // funds small purchases first so a coffee does not depend on a
+    // collateral re-read. Pinning the shape means a reordering is a
+    // visible test change rather than a silent cost shift to customers.
+    let c = certificate("25000");
+    let t = tranches_for(&c);
+    let keys: Vec<&str> = t.iter().map(|x| x.key.as_str()).collect();
+    assert_eq!(keys, vec!["grace", "securities"]);
+    assert_eq!(t[0].remaining, Decimal::from(GRACE_TRANCHE));
+    assert_eq!(
+        t[1].remaining, c.available,
+        "the collateral tranche is exactly the certificate's headroom"
+    );
+}
+
+#[test]
+fn the_collateral_tranche_shrinks_with_availability() {
+    // Availability below the grace line: the partial is capped at what is
+    // available, and grace still funds it because the amount fits there.
+    let c = certificate("400");
+    let t = tranches_for(&c);
+    assert_eq!(t[1].remaining, dec("400"));
+    assert_eq!(
+        decide_for("active", &c, dec("900"), true),
+        Decision::ApprovePartial {
+            amount: dec("400"),
+            tranche: "grace".into()
+        },
+        "the partial amount is availability, funded from grace"
+    );
+}
+
+// ── decide_for: the handler's decision path, without I/O ─────────────────
+
+#[test]
+fn decide_for_declines_a_frozen_line() {
+    let c = certificate("25000");
+    assert_eq!(
+        decide_for("frozen", &c, dec("10"), true),
+        Decision::Decline {
+            reason: "the line is frozen".into()
+        }
+    );
+}
+
+#[test]
+fn decide_for_approves_a_within_grace_purchase_from_grace() {
+    let c = certificate("25000");
+    assert_eq!(
+        decide_for("active", &c, dec("42.50"), false),
+        Decision::Approve {
+            tranche: "grace".into()
+        }
+    );
+}
+
+#[test]
+fn decide_for_approves_a_large_purchase_from_collateral() {
+    let c = certificate("25000");
+    assert_eq!(
+        decide_for("active", &c, dec("5000"), false),
+        Decision::Approve {
+            tranche: "securities".into()
+        }
+    );
+}
+
+#[test]
+fn decide_for_declines_an_over_limit_purchase_without_partial() {
+    let c = certificate("100");
+    match decide_for("active", &c, dec("500"), false) {
+        Decision::Decline { reason } => assert!(reason.contains("exceeds available")),
+        other => panic!("expected decline, got {other:?}"),
+    }
+}
+
+#[test]
+fn decide_for_partially_approves_when_allowed() {
+    let c = certificate("100");
+    assert_eq!(
+        decide_for("active", &c, dec("500"), true),
+        Decision::ApprovePartial {
+            amount: dec("100"),
+            tranche: "grace".into()
+        },
+        "partial approval caps at availability, funded from grace (500)"
+    );
+}
+
+#[test]
+fn decide_for_never_returns_a_negative_or_over_limit_amount() {
+    // A property over generated availability: whatever the inputs, an
+    // approval never exceeds availability, and a partial is always > 0.
+    for limit in ["0.01", "1", "999999.99"] {
+        for amount in ["0.01", "1.00", "1000000"] {
+            let c = certificate(limit);
+            match decide_for("active", &c, dec(amount), true) {
+                Decision::Approve { .. } => {
+                    assert!(
+                        dec(amount) <= c.available,
+                        "approved {amount} exceeds available {}",
+                        c.available
+                    );
+                }
+                Decision::ApprovePartial { amount: a, .. } => {
+                    assert!(a > Decimal::ZERO, "a partial must be positive");
+                    assert!(a <= c.available, "a partial must fit availability");
+                }
+                Decision::Decline { .. } => {}
+            }
+        }
+    }
+}
+
+#[test]
+fn decide_for_declines_rather_than_approving_on_a_zero_availability_line() {
+    let c = certificate("0");
+    assert!(
+        matches!(
+            decide_for("active", &c, dec("10"), true),
+            Decision::Decline { .. }
+        ),
+        "a fully drawn line cannot approve even partially"
+    );
+}
+
+// ── The router's contract when tranches disagree with availability ───────
+
+#[test]
+fn the_router_names_the_last_tranche_when_none_has_room() {
+    // The decision approves because the amount is within availability; the
+    // tranche names where the liability lands. Falling back to the last
+    // tranche keeps an affordable purchase from being declined because the
+    // caller sized the tranches wrong.
+    let c = certificate("1000");
+    let tight = vec![
+        Tranche {
+            key: "a".into(),
+            remaining: dec("1"),
+        },
+        Tranche {
+            key: "b".into(),
+            remaining: dec("2"),
+        },
+    ];
+    assert_eq!(
+        decide_authorization(false, &c, dec("900"), &tight, false),
+        Decision::Approve {
+            tranche: "b".into()
+        }
+    );
+}
+
+// ── Write-side validation (the LTV ladder and readings) ──────────────────
+//
+// These rules live in the write path because a ladder that cannot compute
+// is worse than a rejected ladder: the compute refuses it later, and the
+// customer sees a limit they cannot explain. Asserting the refusal here
+// keeps the message and the boundary in one place.
+
+fn body(ceiling: &str, entries: Vec<(&str, &str)>) -> LtvPolicyBody {
+    LtvPolicyBody {
+        entries: entries
+            .into_iter()
+            .map(|(class, ltv)| LtvEntryBody {
+                class: class.into(),
+                ltv: dec(ltv),
+                cap_pct: None,
+            })
+            .collect(),
+        combined_ceiling: dec(ceiling),
+        stale_after_hours: 24,
+    }
+}
+
+#[test]
+fn a_valid_ladder_converts_to_the_domain_policy() {
+    let p = validate_policy(&body("0.5", vec![("securities", "0.5")])).expect("valid");
+    assert_eq!(p.combined_ceiling, dec("0.5"));
+    assert_eq!(p.entries.len(), 1);
+    assert_eq!(p.entries[0].class, "securities");
+    assert_eq!(p.stale_after_hours, 24);
+}
+
+#[test]
+fn a_ladder_with_no_entries_is_refused() {
+    let (status, msg) = validate_policy(&body("0.5", vec![])).expect_err("must refuse");
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(msg.contains("at least one ladder entry"), "got: {msg}");
+}
+
+#[test]
+fn an_ltv_outside_zero_to_one_is_refused() {
+    for bad in ["1.01", "-0.01"] {
+        let (status, msg) = validate_policy(&body("0.5", vec![("securities", bad)]))
+            .expect_err("an LTV outside [0,1] must refuse");
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(msg.contains("must be in [0, 1]"), "got: {msg}");
+        assert!(msg.contains(bad), "the message names the offending value");
+    }
+}
+
+#[test]
+fn an_ltv_at_the_boundaries_is_accepted() {
+    // 0 is a class that lends nothing (legitimate: an unaccepted asset the
+    // customer can still see), 1 is fully lendable.
+    for ok in ["0", "1"] {
+        validate_policy(&body("1", vec![("securities", ok)]))
+            .unwrap_or_else(|e| panic!("ltv {ok} must be accepted: {}", e.1));
+    }
+}
+
+#[test]
+fn a_ceiling_outside_the_open_closed_unit_interval_is_refused() {
+    for bad in ["0", "1.01", "-0.5"] {
+        let (status, msg) = validate_policy(&body(bad, vec![("securities", "0.5")]))
+            .expect_err("a ceiling outside (0,1] must refuse");
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(msg.contains("combined_ceiling"), "got: {msg}");
+    }
+}
+
+#[test]
+fn a_ceiling_of_one_is_accepted() {
+    validate_policy(&body("1", vec![("securities", "0.5")])).expect("a ceiling of 1 is valid");
+}
+
+#[test]
+fn a_negative_reading_is_refused() {
+    let (status, msg) = validate_reading(dec("-0.01")).expect_err("must refuse");
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(msg.contains("must not be negative"), "got: {msg}");
+}
+
+#[test]
+fn a_zero_reading_is_accepted() {
+    // A zero valuation is real (a position closed out); it is not a defect.
+    validate_reading(Decimal::ZERO).expect("zero is a legitimate reading");
+}

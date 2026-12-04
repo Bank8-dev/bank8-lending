@@ -369,6 +369,23 @@ mod tests {
         }
     }
 
+    /// A certificate with a chosen limit, draw and hold - the decision
+    /// tests care about availability, not about how it was derived.
+    fn certificate(limit: &str, drawn: &str, held: &str) -> ComputedCertificate {
+        let credit_limit = dec(limit);
+        let drawn = dec(drawn);
+        let held = dec(held);
+        ComputedCertificate {
+            collateral_total: credit_limit * dec("2"),
+            lendable: credit_limit,
+            credit_limit,
+            drawn,
+            held,
+            available: (credit_limit - drawn - held).max(Decimal::ZERO),
+            rows: Vec::new(),
+        }
+    }
+
     // ── Certificates ─────────────────────────────────────────────────
 
     #[test]
@@ -576,5 +593,338 @@ mod tests {
         let out = run_sweep(dec("100"), &[]);
         assert_eq!(out.amount, Decimal::ZERO);
         assert!(out.contributions.is_empty());
+    }
+
+    // ── The tranche router and partial behaviour ─────────────────────
+    //
+    // `pick_tranche` decides WHICH source funds a purchase, and that is
+    // commercial behaviour: it is what a customer sees on their statement
+    // and what the cost-to-date figure is computed from. These cases pin
+    // the fall-through, since a wrong answer here silently funds a
+    // purchase from the wrong source rather than failing.
+
+    #[test]
+    fn the_router_prefers_the_cheapest_tranche_with_room() {
+        // Grace is first in the waterfall and holds 500, so a purchase
+        // within it never touches collateral-backed headroom - the whole
+        // point of a grace tranche.
+        let c = certificate("25000", "0", "0");
+        let d = decide_authorization(false, &c, dec("400"), &tranches(), false);
+        assert_eq!(
+            d,
+            Decision::Approve {
+                tranche: "grace".into()
+            },
+            "400 fits the grace tranche (500)"
+        );
+    }
+
+    #[test]
+    fn a_purchase_beyond_grace_funds_from_the_collateral_tranche() {
+        // Over the grace line, the next tranche with room takes it. The
+        // customer's statement names `securities`, which is what the
+        // cost-to-date figure is computed from.
+        let c = certificate("25000", "0", "0");
+        let d = decide_authorization(false, &c, dec("900"), &tranches(), false);
+        assert_eq!(
+            d,
+            Decision::Approve {
+                tranche: "securities".into()
+            },
+            "900 exceeds grace (500), so the collateral tranche funds it"
+        );
+    }
+
+    #[test]
+    fn the_router_falls_through_to_the_last_tranche_without_room() {
+        // No tranche can cover it, but the amount is within availability
+        // (the caller sizes the tranches). The decision still approves and
+        // names the most expensive source rather than declining a covered
+        // amount - a decline here would be a false negative on a purchase
+        // the customer can afford.
+        let c = certificate("1000", "0", "0");
+        let tight = vec![
+            Tranche {
+                key: "grace".into(),
+                remaining: dec("1"),
+            },
+            Tranche {
+                key: "securities".into(),
+                remaining: dec("2"),
+            },
+        ];
+        let d = decide_authorization(false, &c, dec("900"), &tight, false);
+        assert_eq!(
+            d,
+            Decision::Approve {
+                tranche: "securities".into()
+            },
+            "no tranche has room, so the last one names the liability"
+        );
+    }
+
+    #[test]
+    fn an_empty_waterfall_still_approves_a_covered_amount() {
+        // A misconfigured caller must not turn a covered purchase into a
+        // decline: the amount is within availability, so the answer is
+        // approve with an unnamed tranche.
+        let c = certificate("1000", "0", "0");
+        let d = decide_authorization(false, &c, dec("100"), &[], false);
+        assert_eq!(
+            d,
+            Decision::Approve {
+                tranche: "unassigned".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_partial_approval_is_refused_when_the_caller_forbids_it() {
+        let c = certificate("1000", "400", "0"); // available 600
+        let d = decide_authorization(false, &c, dec("900"), &tranches(), false);
+        match d {
+            Decision::Decline { reason } => {
+                assert!(reason.contains("exceeds available"), "got: {reason}")
+            }
+            other => panic!("expected a decline, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_partial_approval_of_a_fully_drawn_line_declines() {
+        // Availability is zero, so there is nothing to partially approve:
+        // approving "some of nothing" would report a zero-amount approval.
+        let c = certificate("1000", "1000", "0");
+        let d = decide_authorization(false, &c, dec("100"), &tranches(), true);
+        assert!(
+            matches!(d, Decision::Decline { .. }),
+            "a drawn line must decline, not approve zero: {d:?}"
+        );
+    }
+
+    #[test]
+    fn a_zero_or_negative_amount_declines() {
+        let c = certificate("1000", "0", "0");
+        for amount in [Decimal::ZERO, dec("-1")] {
+            let d = decide_authorization(false, &c, amount, &tranches(), true);
+            assert!(
+                matches!(d, Decision::Decline { .. }),
+                "amount {amount} must decline: {d:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_frozen_line_declines_even_a_covered_amount() {
+        // Order matters: the freeze check precedes the availability check,
+        // so a frozen line with plenty of headroom still declines.
+        let c = certificate("10000", "0", "0");
+        let d = decide_authorization(true, &c, dec("1"), &tranches(), true);
+        assert_eq!(
+            d,
+            Decision::Decline {
+                reason: "the line is frozen".into()
+            }
+        );
+    }
+
+    // ── Certificate edge cases ───────────────────────────────────────
+
+    #[test]
+    fn a_certificate_with_no_readings_issues_zero_not_an_error() {
+        // No collateral is a legitimate state (a line whose feed has not
+        // reported), and it must produce a zero limit with legible rows -
+        // not an error a customer sees as a broken page.
+        let p = policy();
+        let c = compute_certificate(&p, &[], Decimal::ZERO, Decimal::ZERO).expect("certificate");
+        assert_eq!(c.collateral_total, Decimal::ZERO);
+        assert_eq!(c.lendable, Decimal::ZERO);
+        assert_eq!(c.credit_limit, Decimal::ZERO);
+        assert_eq!(c.available, Decimal::ZERO);
+        assert_eq!(c.rows.len(), 6, "every row still renders");
+    }
+
+    #[test]
+    fn a_reading_outside_every_ladder_class_is_counted_but_not_lendable() {
+        // The class is not in the ladder, so it contributes to the
+        // collateral total (the customer sees it) but lends nothing. That
+        // asymmetry is what tells a customer their asset is not accepted.
+        let p = policy();
+        let readings = vec![reading("art", "1000", true)];
+        let c = compute_certificate(&p, &readings, Decimal::ZERO, Decimal::ZERO).expect("cert");
+        assert_eq!(c.collateral_total, dec("1000"));
+        assert_eq!(c.lendable, Decimal::ZERO, "art is not in the ladder");
+        assert_eq!(c.credit_limit, Decimal::ZERO);
+    }
+
+    #[test]
+    fn a_mixed_fresh_and_stale_portfolio_counts_only_the_fresh_half() {
+        let p = policy();
+        let readings = vec![
+            reading("securities", "1000", true),
+            reading("securities", "9000", false),
+        ];
+        let c = compute_certificate(&p, &readings, Decimal::ZERO, Decimal::ZERO).expect("cert");
+        assert_eq!(
+            c.collateral_total,
+            dec("1000"),
+            "the stale 9000 must not inflate the total"
+        );
+    }
+
+    #[test]
+    fn a_zero_lendable_class_is_skipped_without_dividing() {
+        // A class present in the ladder with a zero LTV lends nothing and
+        // must not disturb the sum.
+        let mut p = policy();
+        p.entries.push(LtvEntry {
+            class: "cash".into(),
+            ltv: Decimal::ZERO,
+            cap_pct: None,
+        });
+        let readings = vec![
+            reading("securities", "1000", true),
+            reading("cash", "500", true),
+        ];
+        let c = compute_certificate(&p, &readings, Decimal::ZERO, Decimal::ZERO).expect("cert");
+        assert_eq!(c.lendable, dec("500"), "only the securities half lends");
+    }
+
+    #[test]
+    fn drawn_and_held_both_consume_the_limit() {
+        // The two consume independently: a limit of 1000 with 300 drawn and
+        // 200 held leaves 500, and neither figure is double-counted.
+        let p = policy();
+        let readings = vec![reading("securities", "2000", true)]; // lendable 1000
+        let c = compute_certificate(&p, &readings, dec("300"), dec("200")).expect("cert");
+        assert_eq!(c.credit_limit, dec("1000"));
+        assert_eq!(c.available, dec("500"));
+    }
+
+    #[test]
+    fn an_over_drawn_line_floors_availability_at_zero_not_negative() {
+        let p = policy();
+        let readings = vec![reading("securities", "2000", true)]; // limit 1000
+        let c = compute_certificate(&p, &readings, dec("9000"), Decimal::ZERO).expect("cert");
+        assert_eq!(
+            c.available,
+            Decimal::ZERO,
+            "an over-drawn line reports zero, never a negative spendable"
+        );
+    }
+
+    #[test]
+    fn a_ceiling_at_the_boundaries_is_accepted_and_beyond_refused() {
+        let mut p = policy();
+        // Exactly 1.0 is a valid ceiling (all collateral lends).
+        p.combined_ceiling = Decimal::ONE;
+        assert!(compute_certificate(&p, &[], Decimal::ZERO, Decimal::ZERO).is_ok());
+        // Zero and above-1 are both invalid.
+        for bad in [Decimal::ZERO, dec("1.01"), dec("-0.5")] {
+            p.combined_ceiling = bad;
+            assert!(
+                matches!(
+                    compute_certificate(&p, &[], Decimal::ZERO, Decimal::ZERO),
+                    Err(CertificateError::InvalidCeiling { .. })
+                ),
+                "ceiling {bad} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn negative_drawn_or_held_is_refused() {
+        let p = policy();
+        for (drawn, held) in [(dec("-1"), Decimal::ZERO), (Decimal::ZERO, dec("-1"))] {
+            assert!(
+                matches!(
+                    compute_certificate(&p, &[], drawn, held),
+                    Err(CertificateError::NegativeInput { .. })
+                ),
+                "drawn {drawn} held {held} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn the_rows_end_at_available_and_sum_to_the_breakdown() {
+        // The transparency contract: every row is ordered, and the last row
+        // is `available` carrying the same figure as the struct. A customer
+        // reading top to bottom lands on the number they can spend.
+        let p = policy();
+        let readings = vec![reading("securities", "2000", true)];
+        let c = compute_certificate(&p, &readings, dec("100"), dec("50")).expect("cert");
+        let keys: Vec<&str> = c.rows.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "collateral_total",
+                "lendable",
+                "credit_limit",
+                "drawn",
+                "held",
+                "available"
+            ],
+            "the row order is a contract, not an implementation detail"
+        );
+        let last = c.rows.last().expect("rows");
+        assert_eq!(last.key, "available");
+        assert_eq!(last.amount, c.available);
+    }
+
+    // ── Sweep edge cases ─────────────────────────────────────────────
+
+    #[test]
+    fn a_sweep_never_contributes_more_than_the_debt() {
+        let out = run_sweep(dec("100"), &[("salary".into(), dec("5000"))]);
+        assert_eq!(out.amount, dec("100"), "the sweep stops at the debt");
+        assert_eq!(out.contributions, vec![("salary".into(), dec("100"))]);
+    }
+
+    #[test]
+    fn a_sweep_walks_past_a_zero_balance_source() {
+        // A source with nothing in it must not appear in the breakdown; a
+        // zero row reads as a source that ran, which it did not.
+        let out = run_sweep(
+            dec("300"),
+            &[
+                ("salary".into(), Decimal::ZERO),
+                ("dividends".into(), dec("100")),
+                ("payroll".into(), dec("400")),
+            ],
+        );
+        assert_eq!(out.amount, dec("300"));
+        assert_eq!(
+            out.contributions,
+            vec![
+                ("dividends".into(), dec("100")),
+                ("payroll".into(), dec("200"))
+            ],
+            "the empty source is absent, and payroll covers the remainder"
+        );
+    }
+
+    #[test]
+    fn a_sweep_of_zero_debt_contributes_nothing() {
+        let out = run_sweep(Decimal::ZERO, &[("salary".into(), dec("500"))]);
+        assert_eq!(out.amount, Decimal::ZERO);
+        assert!(out.contributions.is_empty());
+    }
+
+    #[test]
+    fn a_sweep_contributions_always_sum_to_the_outcome() {
+        // The invariant the whole function exists for: no cent is invented
+        // or lost across the waterfall, at awkward decimal amounts.
+        let out = run_sweep(
+            dec("1000.05"),
+            &[
+                ("a".into(), dec("333.33")),
+                ("b".into(), dec("333.33")),
+                ("c".into(), dec("333.39")),
+            ],
+        );
+        let sum: Decimal = out.contributions.iter().map(|(_, a)| *a).sum();
+        assert_eq!(sum, out.amount);
+        assert_eq!(out.amount, dec("1000.05"), "the full debt is covered");
     }
 }

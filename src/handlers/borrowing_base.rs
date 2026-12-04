@@ -610,6 +610,57 @@ pub async fn recompute_certificate(
 
 // ── Authorisations ────────────────────────────────────────────────────────
 
+/// The grace tranche's size, in the line's denomination.
+///
+/// A small amount approves without touching collateral-backed headroom - a
+/// coffee purchase should not be gated on a collateral re-read. The number
+/// is policy data; it lives here so the waterfall is one visible shape
+/// rather than a literal buried in the handler.
+pub const GRACE_TRANCHE: i64 = 500;
+
+/// The tranche waterfall for one authorization, in priority order.
+///
+/// The ORDER is policy: grace first (cheap, uncollateralised), then the
+/// line's own collateral-backed headroom.
+/// [`borrowing_base::decide_authorization`] picks the first tranche with
+/// room, so this function's ordering IS the commercial behaviour - which is
+/// why it is a separate, testable unit rather than two literals inside the
+/// handler.
+pub fn tranches_for(certificate: &ComputedCertificate) -> Vec<Tranche> {
+    vec![
+        Tranche {
+            key: "grace".into(),
+            remaining: Decimal::from(GRACE_TRANCHE),
+        },
+        Tranche {
+            key: "securities".into(),
+            remaining: certificate.available,
+        },
+    ]
+}
+
+/// Decide an authorization against a loaded certificate.
+///
+/// Extracted from the handler so the whole decision path - frozen state,
+/// the waterfall shape, partial behaviour - is exercisable without a
+/// database, an auth token or a Shield engine. The handler's remaining
+/// work is I/O: load, call this, persist, publish.
+pub fn decide_for(
+    line_status: &str,
+    certificate: &ComputedCertificate,
+    amount: Decimal,
+    allow_partial: bool,
+) -> Decision {
+    let tranches = tranches_for(certificate);
+    borrowing_base::decide_authorization(
+        line_status == "frozen",
+        certificate,
+        amount,
+        &tranches,
+        allow_partial,
+    )
+}
+
 /// `POST /v1/authorisations` - the JIT decision.
 ///
 /// Idempotent per (line, external_ref): a re-sent decision returns the
@@ -718,24 +769,9 @@ pub async fn decide(
     };
 
     // The tranche waterfall: grace -> the line's own securities tranche
-    // (sized by the certificate's headroom). The order is policy.
-    let tranches = vec![
-        Tranche {
-            key: "grace".into(),
-            remaining: Decimal::from(500),
-        },
-        Tranche {
-            key: "securities".into(),
-            remaining: certificate.available,
-        },
-    ];
-    let decision = borrowing_base::decide_authorization(
-        status == "frozen",
-        &certificate,
-        req.amount,
-        &tranches,
-        req.allow_partial,
-    );
+    // (sized by the certificate's headroom). The order is policy, and
+    // `decide_for` owns it so the shape is testable without a database.
+    let decision = decide_for(&status, &certificate, req.amount, req.allow_partial);
 
     let (outcome, approved_amount, tranche, decline_reason) = match &decision {
         Decision::Approve { tranche } => ("approve", req.amount, Some(tranche.clone()), None),
@@ -1026,12 +1062,7 @@ pub async fn land_reading(
         sentin8::shield::EvalTarget::new("bank8:lending:credit:collateral:write"),
     )
     .await?;
-    if req.value < Decimal::ZERO {
-        return Err((
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "value must not be negative".into(),
-        ));
-    }
+    validate_reading(req.value)?;
     let mut tx = state.pool.begin().await.map_err(err_db)?;
     set_tenant_context(&mut tx, a.env_id()).await;
     // Find-or-create the link (a feed lands readings by source ref).
@@ -1092,6 +1123,68 @@ pub async fn land_reading(
 
 // ── Policies ──────────────────────────────────────────────────────────────
 
+/// Validate and convert an LTV policy body into the domain ladder.
+///
+/// Extracted from the handler so the write-side rules are testable without
+/// an auth token: shape validation happens here (entries present, LTVs in
+/// [0,1], ceiling in (0,1]), and the recompute re-validates semantically.
+/// Duplicating the check across the two paths is deliberate - the write
+/// refuses an obviously wrong ladder, and the compute refuses one whose
+/// arithmetic cannot be satisfied.
+pub fn validate_policy(body: &LtvPolicyBody) -> Result<LtvPolicy, (StatusCode, String)> {
+    if body.entries.is_empty() {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "a policy needs at least one ladder entry".into(),
+        ));
+    }
+    for e in &body.entries {
+        if !(Decimal::ZERO <= e.ltv && e.ltv <= Decimal::ONE) {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("class {} ltv must be in [0, 1], got {}", e.class, e.ltv),
+            ));
+        }
+    }
+    if !(Decimal::ZERO < body.combined_ceiling && body.combined_ceiling <= Decimal::ONE) {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "combined_ceiling must be in (0, 1], got {}",
+                body.combined_ceiling
+            ),
+        ));
+    }
+    Ok(LtvPolicy {
+        entries: body
+            .entries
+            .iter()
+            .map(|e| LtvEntry {
+                class: e.class.clone(),
+                ltv: e.ltv,
+                cap_pct: e.cap_pct,
+            })
+            .collect(),
+        combined_ceiling: body.combined_ceiling,
+        stale_after_hours: body.stale_after_hours,
+    })
+}
+
+/// Reject a collateral reading that cannot be true.
+///
+/// A negative valuation is a feed defect, not a customer state: it must
+/// never reach the certificate arithmetic, where it would silently reduce
+/// the collateral total and understate a limit.
+pub fn validate_reading(value: Decimal) -> Result<(), (StatusCode, String)> {
+    if value < Decimal::ZERO {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "value must not be negative".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// `PUT /v1/ltv-policies/{name}` - upsert an LTV policy draft.
 ///
 /// The ladder is data. Validation is at write here (the shape), and the
@@ -1124,45 +1217,7 @@ pub async fn upsert_policy(
     .await?;
     // Shape validation at write: entries non-empty, LTVs in [0, 1],
     // ceiling in (0, 1]. The recompute re-validates semantically.
-    if req.parameters.entries.is_empty() {
-        return Err((
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "a policy needs at least one ladder entry".into(),
-        ));
-    }
-    for e in &req.parameters.entries {
-        if !(Decimal::ZERO <= e.ltv && e.ltv <= Decimal::ONE) {
-            return Err((
-                StatusCode::UNPROCESSABLE_ENTITY,
-                format!("class {} ltv must be in [0, 1], got {}", e.class, e.ltv),
-            ));
-        }
-    }
-    if !(Decimal::ZERO < req.parameters.combined_ceiling
-        && req.parameters.combined_ceiling <= Decimal::ONE)
-    {
-        return Err((
-            StatusCode::UNPROCESSABLE_ENTITY,
-            format!(
-                "combined_ceiling must be in (0, 1], got {}",
-                req.parameters.combined_ceiling
-            ),
-        ));
-    }
-    let parsed = LtvPolicy {
-        entries: req
-            .parameters
-            .entries
-            .iter()
-            .map(|e| LtvEntry {
-                class: e.class.clone(),
-                ltv: e.ltv,
-                cap_pct: e.cap_pct,
-            })
-            .collect(),
-        combined_ceiling: req.parameters.combined_ceiling,
-        stale_after_hours: req.parameters.stale_after_hours,
-    };
+    let parsed = validate_policy(&req.parameters)?;
     let mut tx = state.pool.begin().await.map_err(err_db)?;
     set_tenant_context(&mut tx, a.env_id()).await;
     let row = sqlx::query_scalar::<_, Uuid>(
