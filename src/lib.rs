@@ -27,3 +27,4 @@ pub mod policy;
 pub mod registration;
 pub mod seed;
 pub mod server;
+pub mod tenant_snapshot;

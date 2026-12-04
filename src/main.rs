@@ -42,6 +42,8 @@ mod registration;
 #[allow(dead_code)]
 mod seed;
 mod server;
+#[allow(dead_code)]
+mod tenant_snapshot;
 
 use utoipa::OpenApi;
 

@@ -42,6 +42,14 @@ const M2M_GRANTS: &[M2mGrant] = &[
             "bank8:ledger:balances:read",
         ],
     },
+    // The Sys tenant-snapshot read (the cross-env operator lane's
+    // existence check - see tenant_snapshot.rs, mirroring the ledger's
+    // VDC §VDC.5 client): cert-presenting, no M2M token, the scope rides
+    // the enroll-published registry map.
+    M2mGrant {
+        workload: "bank8:lending-sys",
+        scopes: &["sentin8:sys:tenants:read"],
+    },
     M2mGrant {
         workload: "bank8:lending-policy",
         scopes: &["sentin8:bus:consume", "sentin8:stat:measure"],

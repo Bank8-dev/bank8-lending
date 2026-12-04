@@ -866,7 +866,7 @@
         },
         "security": [
           {
-            "bank8:lending:credit:authorisations:write": []
+            "bank8:lending:credit:decisions:write": []
           }
         ]
       }
@@ -2290,6 +2290,40 @@
         "responses": {
           "200": {
             "description": "Policy upserted (draft)"
+          }
+        },
+        "security": [
+          {
+            "bank8:lending:credit:policies:write": []
+          }
+        ]
+      }
+    },
+    "/v1/ltv-policies/{name}/activate": {
+      "post": {
+        "tags": [
+          "policies"
+        ],
+        "summary": "`POST /v1/ltv-policies/{name}/activate` - promote a DRAFT ladder to\nACTIVE.",
+        "description": "Activation is an operator's RECORDED act, never a shipped default or a\nside effect of writing: an invented ladder that silently became the\nlive limit is the plausible-but-wrong failure. Exactly ONE ladder is\nactive per env (the recompute reads `status = 'active' LIMIT 1`), so\nactivating one supersedes the previous - the engine's next certificate\nderives from the new values, and the event carries both ids.",
+        "operationId": "activate_policy",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Policy name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Policy activated"
+          },
+          "404": {
+            "description": "No such policy"
           }
         },
         "security": [

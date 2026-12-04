@@ -179,6 +179,10 @@ pub fn routes(router: axum::Router<AppState>, state: AppState) -> axum::Router<A
             "/v1/ltv-policies/{name}",
             axum::routing::put(handlers::borrowing_base::upsert_policy),
         )
+        .route(
+            "/v1/ltv-policies/{name}/activate",
+            axum::routing::post(handlers::borrowing_base::activate_policy),
+        )
         // ── Collateral and coverage ────────────────────────────────────
         .route(
             "/v1/loans/{id}/collateral",

@@ -18,7 +18,7 @@
 //! certificate it read, its outcome and its latency - the audit spine.
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     Json,
 };
@@ -195,6 +195,81 @@ pub const SWEEP_SOURCES: &[(&str, &str)] = &[
     ("card_spending", "Card spending repayments"),
 ];
 
+/// The env a CLI/platform caller targets (`?target_env_id=<uuid>`) - the
+/// platform-wide tenancy contract (the ledger's `contracts.rs` is the
+/// reference). Absent → the caller's own env (the app-BFF lane: the
+/// session token IS env-scoped). Present and DIFFERENT → the caller must
+/// hold an admin scope (`sentin8:sys:admin` / `org:admin` / `env:admin`)
+/// or be an enrolled func-granted m2m workload; otherwise 403. A
+/// malformed id is a 400; an authorized id that names no env in
+/// `sys.environments` is a 404 - never an empty 200, because the env
+/// decides which book the certificate addresses.
+#[derive(Debug, Default, Deserialize, utoipa::IntoParams, ToSchema)]
+pub struct TargetEnvQuery {
+    /// Target env (RLS context); omitted = the caller's own env.
+    #[serde(default)]
+    pub target_env_id: Option<String>,
+}
+
+/// Resolve and AUTHORIZE the tenant env for an operator request (see
+/// [`TargetEnvQuery`]). The CLI passthrough rides this param because the
+/// ops token resolves to the SYSTEM env: without it the ladder, the
+/// readings and the recompute all wrote into the platform env, where
+/// the customer's book is invisible.
+pub async fn resolve_target_env(
+    a: &crate::auth::AuthContext,
+    q: &TargetEnvQuery,
+) -> Result<Uuid, (StatusCode, String)> {
+    let own = a.env_id();
+    let requested = q.target_env_id.as_deref();
+    let env = match requested {
+        None => own,
+        Some(s) => {
+            let e = Uuid::parse_str(s).map_err(|err| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid target_env_id: {err}"),
+                )
+            })?;
+            if e == own {
+                return Ok(own);
+            }
+            // Cross-env: an admin scope or an enrolled func-granted m2m
+            // workload.
+            let m2m_granted = a
+                .workload
+                .as_ref()
+                .map(|w| {
+                    w.scopes.iter().any(|s| {
+                        s.starts_with("sentin8:func:")
+                            && (s.ends_with(":write") || s.ends_with(":execute"))
+                    })
+                })
+                .unwrap_or(false);
+            let authorized = a.claims.is_platform_admin()
+                || a.claims.is_org_admin()
+                || a.claims.is_env_admin()
+                || m2m_granted;
+            if !authorized {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "caller has no role in the target environment".into(),
+                ));
+            }
+            e
+        }
+    };
+    // The env must exist - Sys is the source of truth (fail-closed).
+    match crate::tenant_snapshot::env_org_id(env).await {
+        Ok(Some(_)) => Ok(env),
+        Ok(None) => Err((
+            StatusCode::NOT_FOUND,
+            format!("target environment {env} not found"),
+        )),
+        Err(e) => Err((StatusCode::BAD_GATEWAY, format!("env lookup: {e}"))),
+    }
+}
+
 /// `GET /v1/credit-lines` - the caller's lines (holder-scoped by the
 /// RLS policies; a customer sees only their own).
 #[utoipa::path(
@@ -302,12 +377,26 @@ pub async fn open_line(
     .await?;
     let mut tx = state.pool.begin().await.map_err(err_db)?;
     set_tenant_context(&mut tx, a.env_id()).await;
+    // A user token opens ITS OWN line: `customer_id` from the body is only
+    // honoured for an M2M caller (an origination service). Granting a
+    // customer the write scope must never let them choose whose line
+    // they opened - the holder id is the token's subject, nothing else.
+    let customer_id = if a.claims.token_tp == "m2m" {
+        req.customer_id
+    } else {
+        a.claims.sub.parse::<Uuid>().map_err(|_| {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "the session has no user id".into(),
+            )
+        })?
+    };
     let row = sqlx::query(&format!(
         r#"INSERT INTO credit_lines (env_id, customer_id, card_id, denomination)
            VALUES ($1, $2, $3, $4) RETURNING {LINE_COLUMNS}"#
     ))
     .bind(a.env_id())
-    .bind(req.customer_id)
+    .bind(customer_id)
     .bind(req.card_id.as_deref().filter(|s| !s.trim().is_empty()))
     .bind(req.denomination.trim())
     .fetch_one(&mut *tx)
@@ -446,6 +535,7 @@ pub async fn recompute_certificate(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
+    Query(teq): Query<TargetEnvQuery>,
 ) -> Result<Json<CertificateResponse>, (StatusCode, String)> {
     let a = auth::verify_token(&state.config, &headers).await?;
     crate::policy::require(
@@ -455,14 +545,18 @@ pub async fn recompute_certificate(
         sentin8::shield::EvalTarget::new("bank8:lending:credit:certificates:write"),
     )
     .await?;
+    // The tenant env: the caller's own unless a platform caller names one
+    // (`?target_env_id`) - the CLI lane rides this param because the ops
+    // token resolves to the SYSTEM env, where this env's lines are absent.
+    let env_id = resolve_target_env(&a, &teq).await?;
     let mut tx = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut tx, a.env_id()).await;
+    set_tenant_context(&mut tx, env_id).await;
 
     // The line must exist and be open.
     let line: Option<(String,)> =
         sqlx::query_as("SELECT denomination FROM credit_lines WHERE id = $1 AND env_id = $2")
             .bind(id)
-            .bind(a.env_id())
+            .bind(env_id)
             .fetch_optional(&mut *tx)
             .await
             .map_err(err_db)?;
@@ -475,7 +569,7 @@ pub async fn recompute_certificate(
     let policy_row = sqlx::query(
         "SELECT id, parameters FROM credit_ltv_policies WHERE env_id = $1 AND status = 'active' LIMIT 1",
     )
-    .bind(a.env_id())
+    .bind(env_id)
     .fetch_optional(&mut *tx)
     .await
     .map_err(err_db)?;
@@ -505,7 +599,7 @@ pub async fn recompute_certificate(
             WHERE l.env_id = $1 AND l.line_id = $2
             ORDER BY l.id, v.observed_at DESC"#,
     )
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(id)
     .fetch_all(&mut *tx)
     .await
@@ -533,7 +627,7 @@ pub async fn recompute_certificate(
             WHERE line_id = $1 AND env_id = $2 ORDER BY as_of DESC LIMIT 1"#,
     )
     .bind(id)
-    .bind(a.env_id())
+    .bind(env_id)
     .fetch_optional(&mut *tx)
     .await
     .map_err(err_db)?;
@@ -551,7 +645,7 @@ pub async fn recompute_certificate(
            ON CONFLICT (line_id, as_of) DO NOTHING
            RETURNING id, line_id, as_of, credit_limit, drawn, held, available, rows"#,
     )
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(id)
     .bind(today)
     .bind(computed.credit_limit)
@@ -573,7 +667,7 @@ pub async fn recompute_certificate(
                     WHERE line_id = $1 AND env_id = $2 AND as_of = $3"#,
             )
             .bind(id)
-            .bind(a.env_id())
+            .bind(env_id)
             .bind(today)
             .fetch_one(&mut *tx)
             .await
@@ -586,7 +680,7 @@ pub async fn recompute_certificate(
 
     sentin8::bus::outbox::insert_outbox_row(
         &mut *tx,
-        a.env_id(),
+        env_id,
         "credit",
         "bank8:lending:credit:certificate:issued",
         &serde_json::json!({
@@ -682,10 +776,12 @@ pub fn decide_for(
 pub async fn decide(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(teq): Query<TargetEnvQuery>,
     Json(req): Json<AuthorisationRequest>,
 ) -> Result<Json<AuthorisationResponse>, (StatusCode, String)> {
     let started = std::time::Instant::now();
     let a = auth::verify_token(&state.config, &headers).await?;
+    let env_id = resolve_target_env(&a, &teq).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -695,7 +791,7 @@ pub async fn decide(
     .await?;
 
     let mut tx = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut tx, a.env_id()).await;
+    set_tenant_context(&mut tx, env_id).await;
 
     // Idempotency first: a re-sent external_ref returns the original
     // decision, unchanged.
@@ -707,7 +803,7 @@ pub async fn decide(
     )
     .bind(req.line_id)
     .bind(req.external_ref.trim())
-    .bind(a.env_id())
+    .bind(env_id)
     .fetch_optional(&mut *tx)
     .await
     .map_err(err_db)?
@@ -730,7 +826,7 @@ pub async fn decide(
     let line =
         sqlx::query("SELECT id, status FROM credit_lines WHERE id = $1 AND env_id = $2 FOR UPDATE")
             .bind(req.line_id)
-            .bind(a.env_id())
+            .bind(env_id)
             .fetch_optional(&mut *tx)
             .await
             .map_err(err_db)?;
@@ -748,7 +844,7 @@ pub async fn decide(
             WHERE line_id = $1 AND env_id = $2 ORDER BY as_of DESC LIMIT 1"#,
     )
     .bind(req.line_id)
-    .bind(a.env_id())
+    .bind(env_id)
     .fetch_optional(&mut *tx)
     .await
     .map_err(err_db)?;
@@ -790,7 +886,7 @@ pub async fn decide(
            RETURNING id, line_id, external_ref, outcome, approved_amount,
                      tranche, decline_reason, certificate_id, latency_ms"#,
     )
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(req.line_id)
     .bind(cert.get::<Uuid, _>("id"))
     .bind(req.external_ref.trim())
@@ -806,7 +902,7 @@ pub async fn decide(
 
     sentin8::bus::outbox::insert_outbox_row(
         &mut *tx,
-        a.env_id(),
+        env_id,
         "credit",
         &format!(
             "bank8:lending:credit:authorisation:{}",
@@ -1052,6 +1148,7 @@ pub async fn land_reading(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
+    Query(teq): Query<TargetEnvQuery>,
     Json(req): Json<ValuationRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let a = auth::verify_token(&state.config, &headers).await?;
@@ -1063,8 +1160,9 @@ pub async fn land_reading(
     )
     .await?;
     validate_reading(req.value)?;
+    let env_id = resolve_target_env(&a, &teq).await?;
     let mut tx = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut tx, a.env_id()).await;
+    set_tenant_context(&mut tx, env_id).await;
     // Find-or-create the link (a feed lands readings by source ref).
     let link = sqlx::query_scalar::<_, Uuid>(
         r#"INSERT INTO credit_collateral_links (env_id, line_id, source_kind, source_ref)
@@ -1073,7 +1171,7 @@ pub async fn land_reading(
              SET source_ref = EXCLUDED.source_ref
            RETURNING id"#,
     )
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(id)
     .bind(req.source_kind.trim())
     .bind(req.source_ref.trim())
@@ -1085,7 +1183,7 @@ pub async fn land_reading(
              (env_id, link_id, value, confidence_low, observed_at)
            VALUES ($1, $2, $3, $4, $5) RETURNING id, value, observed_at"#,
     )
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(link)
     .bind(req.value)
     .bind(req.confidence_low)
@@ -1095,7 +1193,7 @@ pub async fn land_reading(
     .map_err(err_db)?;
     sentin8::bus::outbox::insert_outbox_row(
         &mut *tx,
-        a.env_id(),
+        env_id,
         "credit",
         "bank8:lending:credit:collateral:readinglanded",
         &serde_json::json!({
@@ -1205,6 +1303,7 @@ pub async fn upsert_policy(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(name): Path<String>,
+    Query(teq): Query<TargetEnvQuery>,
     Json(req): Json<UpsertPolicyRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let a = auth::verify_token(&state.config, &headers).await?;
@@ -1218,8 +1317,9 @@ pub async fn upsert_policy(
     // Shape validation at write: entries non-empty, LTVs in [0, 1],
     // ceiling in (0, 1]. The recompute re-validates semantically.
     let parsed = validate_policy(&req.parameters)?;
+    let env_id = resolve_target_env(&a, &teq).await?;
     let mut tx = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut tx, a.env_id()).await;
+    set_tenant_context(&mut tx, env_id).await;
     let row = sqlx::query_scalar::<_, Uuid>(
         r#"INSERT INTO credit_ltv_policies (env_id, name, status, parameters)
            VALUES ($1, $2, 'draft', $3)
@@ -1227,7 +1327,7 @@ pub async fn upsert_policy(
              SET parameters = EXCLUDED.parameters
            RETURNING id"#,
     )
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(name.trim())
     .bind(serde_json::to_value(&parsed).unwrap_or_default())
     .fetch_one(&mut *tx)
@@ -1235,7 +1335,7 @@ pub async fn upsert_policy(
     .map_err(err_db)?;
     sentin8::bus::outbox::insert_outbox_row(
         &mut *tx,
-        a.env_id(),
+        env_id,
         "credit",
         "bank8:lending:credit:policy:upserted",
         &serde_json::json!({ "policy_id": row, "name": name.trim() }),
@@ -1251,4 +1351,96 @@ pub async fn upsert_policy(
     Ok(Json(
         serde_json::json!({ "id": row, "name": name.trim(), "status": "draft" }),
     ))
+}
+
+/// `POST /v1/ltv-policies/{name}/activate` - promote a DRAFT ladder to
+/// ACTIVE.
+///
+/// Activation is an operator's RECORDED act, never a shipped default or a
+/// side effect of writing: an invented ladder that silently became the
+/// live limit is the plausible-but-wrong failure. Exactly ONE ladder is
+/// active per env (the recompute reads `status = 'active' LIMIT 1`), so
+/// activating one supersedes the previous - the engine's next certificate
+/// derives from the new values, and the event carries both ids.
+#[utoipa::path(
+    post,
+    path = "/v1/ltv-policies/{name}/activate",
+    params(("name" = String, Path, description = "Policy name")),
+    responses(
+        (status = 200, description = "Policy activated"),
+        (status = 404, description = "No such policy"),
+    ),
+    security(("bank8:lending:credit:policies:write" = [])),
+    tag = "policies",
+)]
+pub async fn activate_policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Query(teq): Query<TargetEnvQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:lending:credit:policies:write"),
+    )
+    .await?;
+    let env_id = resolve_target_env(&a, &teq).await?;
+    let mut tx = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut tx, env_id).await;
+    // The ladder to activate, and the one it supersedes (read together so
+    // the event cannot disagree with the tables).
+    let row = sqlx::query(
+        r#"UPDATE credit_ltv_policies
+              SET status = 'active'
+            WHERE env_id = $1 AND name = $2
+           RETURNING id"#,
+    )
+    .bind(env_id)
+    .bind(name.trim())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(err_db)?;
+    let Some(activated) = row else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("no policy named '{}'", name.trim()),
+        ));
+    };
+    // Supersede: at most one active ladder per env.
+    sqlx::query(
+        r#"UPDATE credit_ltv_policies
+              SET status = 'deprecated'
+            WHERE env_id = $1 AND status = 'active' AND id <> $2"#,
+    )
+    .bind(env_id)
+    .bind(activated.get::<Uuid, _>("id"))
+    .execute(&mut *tx)
+    .await
+    .map_err(err_db)?;
+    sentin8::bus::outbox::insert_outbox_row(
+        &mut *tx,
+        env_id,
+        "credit",
+        "bank8:lending:credit:policy:activated",
+        &serde_json::json!({
+            "policy_id": activated.get::<Uuid, _>("id"),
+            "name": name.trim(),
+        }),
+    )
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("outbox insert failed: {e}"),
+        )
+    })?;
+    tx.commit().await.map_err(err_db)?;
+    Ok(Json(serde_json::json!({
+        "id": activated.get::<Uuid, _>("id"),
+        "name": name.trim(),
+        "status": "active",
+    })))
 }
