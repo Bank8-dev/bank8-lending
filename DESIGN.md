@@ -142,6 +142,12 @@ erDiagram
     LOAN ||--o{ RESTRUCTURE : "restructured by"
     LOAN ||--o{ COLLATERAL : "secured by"
     LOAN ||--o{ GUARANTOR : "guaranteed by"
+    CREDIT_LINE ||--o{ CREDIT_COLLATERAL_LINK : "reads"
+    CREDIT_COLLATERAL_LINK ||--o{ CREDIT_COLLATERAL_VALUATION : "receives"
+    CREDIT_LINE ||--o{ BORROWING_BASE_CERTIFICATE : "is limited by"
+    CREDIT_LINE ||--o{ CREDIT_DECISION : "is decided on"
+    CREDIT_LINE ||--o{ CREDIT_SWEEP_SETTING : "is repaid by"
+    CREDIT_LINE ||--o{ CREDIT_SWEEP_RUN : "runs"
 
     LOAN {
         uuid id PK
@@ -198,6 +204,24 @@ erDiagram
 | `rate_changes` | Floating-rate repricing events | env |
 | `lending.outbox` / `lending.audit_journal` | Producer tables | FORCE |
 
+**Borrowing base** (the collateral-driven credit decisioning subdomain;
+the layering has one answer per layer - the ledger derives substrate
+availability for its `line_of_credit` product, THIS subdomain computes the
+collateral-driven daily certificate, the facility draw/repay stays the
+lending contract):
+
+| Table | Purpose | RLS tier |
+|---|---|---|
+| `credit_lines` | One collateral-backed line per customer (`UNIQUE (env_id, customer_id)`), binding the card instrument and denomination | holder + env |
+| `credit_collateral_links` | WHERE a line reads collateral: a position-scope or property reference (`UNIQUE (line_id, source_kind, source_ref)`); distinct from the per-loan `collateral` registry | holder + env |
+| `credit_collateral_valuations` | Immutable feed readings; `confidence_low` carries the low end of a confidence interval when a feed provides one - underwriting never rides the point estimate | holder + env |
+| `credit_ltv_policies` | The authored LTV ladder as versioned data (`draft`/`active`/`deprecated`); the VALUES are the operator's product decision, never bank8 defaults | env |
+| `borrowing_base_certificates` | One per (line, day): the day's limit, immutable after issue (`UNIQUE (line_id, as_of)`) - intraday collateral swings never re-price a settled day | holder + env |
+| `credit_decisions` | Every JIT decision with its certificate provenance, outcome, tranche and latency (`UNIQUE (line_id, external_ref)` for callback idempotency) | holder + env |
+| `credit_line_adjustments` | Band transitions (`warning`/`restriction`/`margin_call`/`freeze`/`lifted`) as history, never mutable current-state | env |
+| `credit_sweep_settings` | Which sources may repay a line (copied from the code catalog on open, disabled by default); the waterfall ORDER is engine policy, not customer choice | holder + env |
+| `credit_sweep_runs` | One sweep execution per (line, day), idempotent | env |
+
 **Money precision:** all amounts are `NUMERIC(28,10)`. Rounding is
 applied per period at generation time and the residual is absorbed by
 the final period, so the schedule closes exactly.
@@ -222,6 +246,12 @@ amortizes once and the availability stays consumed.
 | Collections | `GET /v1/collections/queue`, `POST /v1/loans/{id}/delinquency/pause`, `POST …/resume` | `bank8:lending:collections:read` / `:write` | `loan:delinquent` |
 | Security | `GET/POST /v1/loans/{id}/collateral`, `POST /v1/loans/{id}/collateral/{cid}/refresh`, `POST /v1/loans/{id}/collateral/{cid}/lien`, `GET/POST /v1/loans/{id}/guarantors` | `bank8:lending:collateral:read` / `:write` | `collateral:{registered,refreshed,lienupdated}` |
 | Internal | `POST /v1/internal/steps/execute` (Flow proxy-back), `POST /v1/internal/schedules/run` (Cron proxy-back: accrual, due, delinquency) | Shield + M2M | `loan:accrued`, `loan:delinquent` |
+| Borrowing base: lines | `GET/POST /v1/credit-lines`, `GET /v1/credit-lines/{id}` | `bank8:lending:credit:lines:read` / `:write` | `credit:line:opened` |
+| Borrowing base: certificate | `GET /v1/credit-lines/{id}/certificate`, `POST …/{id}/recompute` | `bank8:lending:credit:certificates:read` / `:write` | `credit:certificate:issued` |
+| Borrowing base: decisions | `POST /v1/authorisations` | `bank8:lending:credit:decisions:write` | `credit:authorisation:{approved,declined}` |
+| Borrowing base: sweeps | `GET /v1/credit-lines/{id}/sweeps`, `PUT …/{id}/sweeps/{source}` | `bank8:lending:credit:sweeps:read` / `:write` | `credit:sweep:{completed,skipped}` |
+| Borrowing base: draws | `GET /v1/draws` | `bank8:lending:credit:draws:read` | - |
+| Borrowing base: feeds | `POST /v1/credit-lines/{id}/readings`, `PUT /v1/ltv-policies/{name}` | `bank8:lending:credit:collateral:write` / `bank8:lending:credit:policies:write` | `credit:reading:landed` |
 | Admin/SDUI | `GET /v1/admin/ui/{page}`, `GET /v1/admin/overview` | `bank8:lending:admin` | - |
 
 **Schedule preview contract** (writes nothing; journaled like

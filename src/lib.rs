@@ -7,6 +7,7 @@
 
 pub mod admin_ui;
 pub mod auth;
+pub mod borrowing_base;
 pub mod config;
 pub mod domain;
 pub mod errors;

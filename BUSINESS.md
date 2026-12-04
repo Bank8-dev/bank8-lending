@@ -37,8 +37,11 @@
 | 8 | Delinquency & collections | Ageing buckets, delinquency state, pause, and an officer collections queue |
 | 9 | Restructure & write-off | Reschedule/re-age, write-off, and charge-off - each audited and posted |
 | 10 | Collateral & guarantors | Security registration with valuation and coverage checks |
-| 11 | Domain events | `bank8:lending:*` family (application, loan, repayment, accrual, delinquency, restructure, write-off) |
-| 12 | Health & ops | Health endpoint, metrics, audit journal |
+| 11 | Borrowing base: certificates | The collateral-driven daily limit for a credit line - one certificate per (line, day), immutable after issue, with a plain-language breakdown of every tranche ending at the available figure |
+| 12 | Borrowing base: JIT authorization | Sub-second approve / partial / decline at the point of spend, each decision carrying the certificate it enforced - a decision that cannot be traced to its limit cannot be defended |
+| 13 | Borrowing base: sweeps | Configurable repayment sweeps from declared sources (salary, card spending), participation off by default, idempotent per (line, day) |
+| 14 | Domain events | `bank8:lending:*` family (application, loan, repayment, accrual, delinquency, restructure, write-off, credit line, certificate, authorization, sweep) |
+| 15 | Health & ops | Health endpoint, metrics, audit journal |
 
 **What the service does NOT own (business boundary):**
 

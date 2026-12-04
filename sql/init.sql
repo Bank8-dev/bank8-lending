@@ -357,7 +357,7 @@ CREATE TABLE IF NOT EXISTS lending.rate_changes (
 CREATE INDEX IF NOT EXISTS idx_lending_rate_changes_loan
     ON lending.rate_changes (env_id, loan_id, effective_date DESC);
 
--- ── Syndication (EQU-2) ──────────────────────────────────────────────────
+-- ── Syndication ─────────────────────────────────────────────────
 --
 -- Several lenders funding one loan. The bank's own lead share is an ordinary
 -- participant row, never an implicit remainder: treating it as the remainder
@@ -409,6 +409,176 @@ CREATE TABLE IF NOT EXISTS lending.syndication_allocations (
 CREATE INDEX IF NOT EXISTS idx_lending_syndication_allocations_txn
     ON lending.syndication_allocations (env_id, loan_transaction_id);
 
+-- ── Borrowing base ───────────────────────────────────────────────────────
+--
+-- The credit-decisioning engine for collateral-backed lines: the daily
+-- certificate (immutable per day), the JIT decision with its certificate
+-- provenance, the adjustment bands, the repayment sweep and the authored
+-- LTV ladder. Moved from the maple8 private vertical - the engine is
+-- arithmetic plus schema; the competitive IP is the authored policy DATA,
+-- which ships as an operator's policy pack, never as bank8 defaults.
+--
+-- Layering (one answer per layer): the LEDGER derives the substrate
+-- availability (the product's declared credit_limit less balance);
+-- THIS subdomain computes the collateral-driven daily limit (always the
+-- tighter of the two); the facility draw/repay is the lending contract.
+
+-- One line per customer: the card's binding. The limit itself is NOT here -
+-- it is recomputed daily into an immutable certificate.
+CREATE TABLE IF NOT EXISTS lending.credit_lines (
+    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    env_id          UUID NOT NULL,
+    customer_id     UUID NOT NULL,
+    card_id         TEXT,
+    status          TEXT NOT NULL DEFAULT 'active'
+                    CHECK (status IN ('active', 'frozen', 'closed')),
+    denomination    TEXT NOT NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (env_id, customer_id)
+);
+CREATE INDEX IF NOT EXISTS idx_lending_credit_lines_env
+    ON lending.credit_lines (env_id);
+
+-- WHERE a line reads collateral (a position scope, a property reference):
+-- this row names the source, never the value. Distinct from the per-loan
+-- `collateral` registry - that is security pledged against a contract;
+-- this is a feed pointer a certificate consumes.
+CREATE TABLE IF NOT EXISTS lending.credit_collateral_links (
+    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    env_id          UUID NOT NULL,
+    line_id         UUID NOT NULL REFERENCES lending.credit_lines(id),
+    source_kind     TEXT NOT NULL
+                    CHECK (source_kind IN ('securities', 'property', 'cash')),
+    source_ref      TEXT NOT NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (line_id, source_kind, source_ref)
+);
+
+-- Immutable feed readings: the recompute input, never overwritten. A new
+-- reading is new truth; the certificate names what it consumed.
+CREATE TABLE IF NOT EXISTS lending.credit_collateral_valuations (
+    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    env_id          UUID NOT NULL,
+    link_id         UUID NOT NULL REFERENCES lending.credit_collateral_links(id),
+    value           NUMERIC(28,10) NOT NULL CHECK (value >= 0),
+    -- The LOW end of a confidence interval when a feed provides one;
+    -- underwriting never rides the point estimate.
+    confidence_low  NUMERIC(28,10),
+    observed_at     TIMESTAMPTZ NOT NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_lending_credit_valuations_link
+    ON lending.credit_collateral_valuations (link_id, observed_at);
+
+-- The authored LTV ladder as versioned data: asset classes, LTVs,
+-- concentration caps, the hard combined ceiling, the stale window. The
+-- policy VALUES are the operator's product decision (the private IP) -
+-- bank8 ships the scaffolding, never the values.
+CREATE TABLE IF NOT EXISTS lending.credit_ltv_policies (
+    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    env_id          UUID NOT NULL,
+    name            TEXT NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'draft'
+                    CHECK (status IN ('draft', 'active', 'deprecated')),
+    parameters      JSONB NOT NULL DEFAULT '[]',
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (env_id, name)
+);
+
+-- One per (line, day): the limit for the day, immutable after issue.
+-- Intraday collateral swings never re-price a certificate.
+CREATE TABLE IF NOT EXISTS lending.borrowing_base_certificates (
+    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    env_id          UUID NOT NULL,
+    line_id         UUID NOT NULL REFERENCES lending.credit_lines(id),
+    as_of           DATE NOT NULL,
+    credit_limit    NUMERIC(28,10) NOT NULL CHECK (credit_limit >= 0),
+    drawn           NUMERIC(28,10) NOT NULL DEFAULT 0,
+    held            NUMERIC(28,10) NOT NULL DEFAULT 0,
+    available       NUMERIC(28,10) NOT NULL CHECK (available >= 0),
+    -- The plain-language breakdown rows (the transparency contract):
+    -- [{key, label, amount}] ordered, ending at `available`.
+    rows            JSONB NOT NULL DEFAULT '[]',
+    policy_id       UUID REFERENCES lending.credit_ltv_policies(id),
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (line_id, as_of)
+);
+CREATE INDEX IF NOT EXISTS idx_lending_credit_certs_line
+    ON lending.borrowing_base_certificates (line_id, as_of);
+
+-- Every JIT decision: inputs, the certificate it read, the outcome, the
+-- latency - the audit spine a dispute or an examination reads. A decision
+-- that cannot be traced to the limit it enforced cannot be defended.
+CREATE TABLE IF NOT EXISTS lending.credit_decisions (
+    id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    env_id              UUID NOT NULL,
+    line_id             UUID NOT NULL REFERENCES lending.credit_lines(id),
+    certificate_id      UUID NOT NULL
+                        REFERENCES lending.borrowing_base_certificates(id),
+    -- The caller's idempotency reference (the network authorisation id):
+    -- a re-sent decision returns the original, never a second.
+    external_ref        TEXT NOT NULL,
+    amount              NUMERIC(28,10) NOT NULL CHECK (amount > 0),
+    outcome             TEXT NOT NULL
+                        CHECK (outcome IN ('approve', 'approve_partial', 'decline')),
+    approved_amount     NUMERIC(28,10) NOT NULL DEFAULT 0,
+    -- The funding tranche the waterfall picked.
+    tranche             TEXT,
+    decline_reason      TEXT,
+    -- The ledger hold id once the reservation lands.
+    hold_id             TEXT,
+    latency_ms          INT NOT NULL DEFAULT 0,
+    decided_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (line_id, external_ref)
+);
+CREATE INDEX IF NOT EXISTS idx_lending_credit_decisions_line
+    ON lending.credit_decisions (line_id, decided_at);
+
+-- Band transitions (warning / restriction / margin_call / freeze / lifted):
+-- history is the record, never a mutable current-state.
+CREATE TABLE IF NOT EXISTS lending.credit_line_adjustments (
+    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    env_id          UUID NOT NULL,
+    line_id         UUID NOT NULL REFERENCES lending.credit_lines(id),
+    band            TEXT NOT NULL
+                    CHECK (band IN ('warning', 'restriction', 'margin_call', 'freeze', 'lifted')),
+    reason          TEXT NOT NULL,
+    notice_days     INT,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (line_id, band, reason)
+);
+
+-- The customer's sweep configuration: which sources may repay. The ORDER
+-- is the engine's policy; the customer only toggles participation.
+CREATE TABLE IF NOT EXISTS lending.credit_sweep_settings (
+    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    env_id          UUID NOT NULL,
+    line_id         UUID NOT NULL REFERENCES lending.credit_lines(id),
+    source          TEXT NOT NULL,
+    label           TEXT NOT NULL,
+    enabled         BOOLEAN NOT NULL DEFAULT false,
+    cap             NUMERIC(28,10),
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (line_id, source)
+);
+
+-- One sweep execution, idempotent per (line, date). What it repaid is a
+-- lending repayment through the normal facility path.
+CREATE TABLE IF NOT EXISTS lending.credit_sweep_runs (
+    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    env_id          UUID NOT NULL,
+    line_id         UUID NOT NULL REFERENCES lending.credit_lines(id),
+    run_date        DATE NOT NULL,
+    amount          NUMERIC(28,10) NOT NULL DEFAULT 0,
+    status          TEXT NOT NULL DEFAULT 'completed'
+                    CHECK (status IN ('completed', 'skipped', 'failed')),
+    detail          TEXT,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (line_id, run_date)
+);
+
 -- ── Env-scoped RLS (every table) ─────────────────────────────────────────
 DO $$
 DECLARE t TEXT;
@@ -419,7 +589,10 @@ BEGIN
         'loan_schedules','loan_schedule_periods','loan_transactions',
         'payment_allocations','loan_accruals','delinquency_state',
         'restructures','write_offs','collateral','guarantors','rate_changes',
-        'syndication_shares','syndication_allocations'
+        'syndication_shares','syndication_allocations',
+        'credit_lines','credit_collateral_links','credit_collateral_valuations',
+        'credit_ltv_policies','borrowing_base_certificates','credit_decisions',
+        'credit_line_adjustments','credit_sweep_settings','credit_sweep_runs'
     ] LOOP
         EXECUTE format('ALTER TABLE lending.%I ENABLE ROW LEVEL SECURITY', t);
         EXECUTE format('ALTER TABLE lending.%I FORCE ROW LEVEL SECURITY', t);

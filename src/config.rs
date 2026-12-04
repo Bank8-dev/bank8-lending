@@ -18,6 +18,15 @@ use std::env;
 use sentin8::auth::client::{Client as AuthClient, ClientOptions};
 
 /// Lending configuration.
+///
+/// The shell-owned env fields (`port`, `database_url`, the platform
+/// endpoints, the consume families) document the environment contract and
+/// are read by the SHELL and its spawn logic (captain injects the port;
+/// the pool and consumers take their values there) - the request handlers
+/// never touch them, so the bin target's dead-code analysis flags them.
+/// They stay: the struct is the env surface, and removing a field would
+/// silently drop its documented variable.
+#[allow(dead_code)]
 #[derive(Clone)]
 pub struct LendingConfig {
     pub port: u16,

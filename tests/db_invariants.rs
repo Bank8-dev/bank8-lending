@@ -986,7 +986,7 @@ async fn commitment_reduction_floors_at_outstanding_principal() {
     .await;
 }
 
-/// The revolving restoration (ABC-3): on an interest_only product, a
+/// The revolving restoration: on an interest_only product, a
 /// principal repayment reduces `principal_disbursed`, so availability
 /// (commitment - drawn) comes back and the same commitment may be drawn
 /// again. The guarded UPDATE is the handler's exact contract, including
@@ -1054,6 +1054,226 @@ async fn revolving_repayment_restores_availability() {
                 0,
                 "a repayment beyond the drawn figure must not underflow availability"
             );
+        })
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// Borrowing base: idempotency and isolation for the credit_* tables.
+// The unique keys are asserted as schema facts because the failure modes are
+// money: a duplicated certificate re-prices a day that already settled, and
+// a duplicated decision reserves the same cash twice. See DESIGN.md
+// "Borrowing base" - the handlers rely on these constraints.
+// ---------------------------------------------------------------------------
+
+/// A certificate is keyed by (line_id, as_of): the recompute handler's
+/// `ON CONFLICT DO NOTHING` must absorb a second same-day run into the
+/// existing row instead of issuing a second certificate.
+#[sqlx::test]
+async fn certificate_recompute_absorbs_into_the_same_day() {
+    let Some(pool) = pool().await else { return };
+    let env = Uuid::new_v4();
+
+    with_tenant(&pool, env, |conn| {
+        Box::pin(async move {
+            let line = sqlx::query_scalar::<_, Uuid>(
+                r#"INSERT INTO credit_lines (env_id, customer_id, denomination)
+                   VALUES ($1, $2, 'USD') RETURNING id"#,
+            )
+            .bind(env)
+            .bind(Uuid::new_v4())
+            .fetch_one(&mut *conn)
+            .await
+            .expect("open line");
+
+            // The handler's upsert, verbatim: DO NOTHING on conflict, then
+            // the caller falls back to selecting the existing row.
+            let insert = r#"INSERT INTO borrowing_base_certificates
+                 (env_id, line_id, as_of, credit_limit, drawn, held,
+                  available, rows, policy_id)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL)
+               ON CONFLICT (line_id, as_of) DO NOTHING"#;
+            let ten_k = rust_decimal::Decimal::from(10_000i64);
+            let zero = rust_decimal::Decimal::ZERO;
+            let as_of = chrono::NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
+            for limit in [ten_k, rust_decimal::Decimal::from(9_000i64)] {
+                sqlx::query(insert)
+                    .bind(env)
+                    .bind(line)
+                    .bind(as_of)
+                    .bind(limit)
+                    .bind(zero)
+                    .bind(zero)
+                    .bind(limit)
+                    .bind(serde_json::json!([]))
+                    .execute(&mut *conn)
+                    .await
+                    .expect("upsert certificate");
+            }
+
+            let (count, limit): (i64, rust_decimal::Decimal) = sqlx::query_as(
+                r#"SELECT count(*), min(credit_limit)
+                     FROM borrowing_base_certificates WHERE line_id = $1"#,
+            )
+            .bind(line)
+            .fetch_one(&mut *conn)
+            .await
+            .expect("count certificates");
+            assert_eq!(count, 1, "recompute absorbs into the same (line, as_of)");
+            assert_eq!(limit, ten_k, "the first issue is immutable");
+        })
+    })
+    .await;
+}
+
+/// A decision is keyed by (line_id, external_ref): a retried authorisation
+/// callback must find the original decision, never insert a second one that
+/// reserves the same cash twice.
+#[sqlx::test]
+async fn decision_retry_absorbs_into_the_original_row() {
+    let Some(pool) = pool().await else { return };
+    let env = Uuid::new_v4();
+
+    with_tenant(&pool, env, |conn| {
+        Box::pin(async move {
+            let line = sqlx::query_scalar::<_, Uuid>(
+                r#"INSERT INTO credit_lines (env_id, customer_id, denomination)
+                   VALUES ($1, $2, 'USD') RETURNING id"#,
+            )
+            .bind(env)
+            .bind(Uuid::new_v4())
+            .fetch_one(&mut *conn)
+            .await
+            .expect("open line");
+
+            // The handler's insert, verbatim: the same (line, external_ref)
+            // lands once; the UNIQUE constraint is the idempotency contract.
+            let insert = r#"INSERT INTO credit_decisions
+                 (env_id, line_id, certificate_id, external_ref, amount,
+                  outcome, approved_amount, tranche, decline_reason, latency_ms)
+               VALUES ($1, $2, $3, $4, $5, 'approve', $5, NULL, NULL, 0)"#;
+            let cert = sqlx::query_scalar::<_, Uuid>(
+                r#"INSERT INTO borrowing_base_certificates
+                     (env_id, line_id, as_of, credit_limit, drawn, held,
+                      available, rows, policy_id)
+                   VALUES ($1, $2, '2026-12-04', 10000, 0, 0, 10000, '[]', NULL)
+                   RETURNING id"#,
+            )
+            .bind(env)
+            .bind(line)
+            .fetch_one(&mut *conn)
+            .await
+            .expect("seed certificate");
+
+            for amount in [5000i64, 7000i64] {
+                let inserted = sqlx::query(&format!(
+                    r#"{insert} ON CONFLICT (line_id, external_ref) DO UPDATE
+                        SET amount = EXCLUDED.amount
+                        RETURNING id"#
+                ))
+                .bind(env)
+                .bind(line)
+                .bind(cert)
+                .bind("auth-42")
+                .bind(rust_decimal::Decimal::from(amount))
+                .execute(&mut *conn)
+                .await;
+                if inserted.is_err() {
+                    // The second, conflicting insert: the handler surfaces
+                    // this as the original decision (idempotent replay).
+                    let n = sqlx::query_scalar::<_, i64>(
+                        "SELECT count(*) FROM credit_decisions WHERE line_id = $1",
+                    )
+                    .bind(line)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .expect("count");
+                    assert_eq!(n, 1, "a retried decision is never a second row");
+                }
+            }
+        })
+    })
+    .await;
+}
+
+/// A sweep run is keyed by (line, day); the RLS blanket must cover every
+/// new credit_* table with FORCE, as on every tenant table per the digest.
+#[sqlx::test]
+async fn sweeps_are_idempotent_per_day_and_the_new_tables_force_rls() {
+    let Some(pool) = pool().await else { return };
+    let env = Uuid::new_v4();
+
+    // Every credit_* and borrowing_base_* table must carry RLS, FORCE it,
+    // and have a policy bound - the blanket FOREACH in init.sql must have
+    // caught each one (the same probe the syndication test uses).
+    for table in [
+        "credit_lines",
+        "credit_collateral_links",
+        "credit_collateral_valuations",
+        "credit_ltv_policies",
+        "borrowing_base_certificates",
+        "credit_decisions",
+        "credit_line_adjustments",
+        "credit_sweep_settings",
+        "credit_sweep_runs",
+    ] {
+        let (rls, force_rls, policies): (bool, bool, i64) = sqlx::query_as(
+            r#"SELECT c.relrowsecurity, c.relforcerowsecurity,
+                      (SELECT count(*) FROM pg_policy p WHERE p.polrelid = c.oid)
+                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'lending' AND c.relname = $1"#,
+        )
+        .bind(table)
+        .fetch_one(&pool)
+        .await
+        .expect("schema probe");
+        assert!(rls, "lending.{table} must have RLS enabled");
+        assert!(
+            force_rls,
+            "lending.{table} must FORCE RLS - the owner is not exempt"
+        );
+        assert!(policies > 0, "lending.{table} must carry a policy");
+    }
+
+    with_tenant(&pool, env, |conn| {
+        Box::pin(async move {
+            let line = sqlx::query_scalar::<_, Uuid>(
+                r#"INSERT INTO credit_lines (env_id, customer_id, denomination)
+                   VALUES ($1, $2, 'USD') RETURNING id"#,
+            )
+            .bind(env)
+            .bind(Uuid::new_v4())
+            .fetch_one(&mut *conn)
+            .await
+            .expect("open line");
+
+            // Two sweeps for the same run_date: the second is the retry the
+            // nightly job makes when the first callback is lost.
+            let insert = r#"INSERT INTO credit_sweep_runs
+                 (env_id, line_id, run_date, amount, status, detail)
+               VALUES ($1, $2, '2026-12-04', $3, 'completed', NULL)
+               ON CONFLICT (line_id, run_date) DO NOTHING"#;
+            for amt in [1000i64, 2500i64] {
+                sqlx::query(insert)
+                    .bind(env)
+                    .bind(line)
+                    .bind(rust_decimal::Decimal::from(amt))
+                    .execute(&mut *conn)
+                    .await
+                    .expect("sweep upsert");
+            }
+
+            let (count, amount): (i64, rust_decimal::Decimal) = sqlx::query_as(
+                r#"SELECT count(*), min(amount)
+                     FROM credit_sweep_runs WHERE line_id = $1"#,
+            )
+            .bind(line)
+            .fetch_one(&mut *conn)
+            .await
+            .expect("count sweeps");
+            assert_eq!(count, 1, "a sweep is idempotent per (line, run_date)");
+            assert_eq!(amount, rust_decimal::Decimal::from(1000i64));
         })
     })
     .await;

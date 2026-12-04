@@ -136,6 +136,54 @@ const ADMIN_SCOPES: &[AdminScope] = &[
         role: "bank8:lending:admin",
         scope: "bank8:lending:policy:write",
     },
+    AdminScope::Typed {
+        role: "bank8:lending:admin",
+        scope: "bank8:lending:credit:lines:read",
+    },
+    AdminScope::Typed {
+        role: "bank8:lending:admin",
+        scope: "bank8:lending:credit:lines:write",
+    },
+    AdminScope::Typed {
+        role: "bank8:lending:admin",
+        scope: "bank8:lending:credit:certificates:read",
+    },
+    AdminScope::Typed {
+        role: "bank8:lending:admin",
+        scope: "bank8:lending:credit:certificates:write",
+    },
+    AdminScope::Typed {
+        role: "bank8:lending:admin",
+        scope: "bank8:lending:credit:decisions:write",
+    },
+    AdminScope::Typed {
+        role: "bank8:lending:admin",
+        scope: "bank8:lending:credit:sweeps:read",
+    },
+    AdminScope::Typed {
+        role: "bank8:lending:admin",
+        scope: "bank8:lending:credit:sweeps:write",
+    },
+    AdminScope::Typed {
+        role: "bank8:lending:admin",
+        scope: "bank8:lending:credit:draws:read",
+    },
+    AdminScope::Typed {
+        role: "bank8:lending:admin",
+        scope: "bank8:lending:credit:collateral:read",
+    },
+    AdminScope::Typed {
+        role: "bank8:lending:admin",
+        scope: "bank8:lending:credit:collateral:write",
+    },
+    AdminScope::Typed {
+        role: "bank8:lending:admin",
+        scope: "bank8:lending:credit:policies:read",
+    },
+    AdminScope::Typed {
+        role: "bank8:lending:admin",
+        scope: "bank8:lending:credit:policies:write",
+    },
 ];
 
 const ERROR_CODES: &[ErrorCode] = &[
@@ -314,7 +362,7 @@ permit(principal, action == Action::\"bank8:lending:collateral:write\", resource
 permit(principal, action == Action::\"bank8:lending:admin\", resource) when { principal.scopes.contains(\"bank8:lending:admin\") };\n\
 permit(principal, action == Action::\"bank8:lending:admin\", resource) when { principal.scopes.contains(\"sentin8:sys:admin\") };\n\
 permit(principal, action == Action::\"bank8:lending:admin\", resource) when { principal.scopes.contains(\"sentin8:sys:org:admin\") };\n\
-permit(principal, action == Action::\"bank8:lending:admin\", resource) when { principal.scopes.contains(\"sentin8:sys:env:admin\") };\n";
+permit(principal, action == Action::\"bank8:lending:admin\", resource) when { principal.scopes.contains(\"sentin8:sys:env:admin\") };\npermit(principal, action == Action::\"bank8:lending:credit:lines:read\", resource) when { principal.scopes.contains(\"bank8:lending:credit:lines:read\") };\npermit(principal, action == Action::\"bank8:lending:credit:lines:read\", resource) when { principal.scopes.contains(\"sentin8:sys:admin\") };\npermit(principal, action == Action::\"bank8:lending:credit:lines:read\", resource) when { principal.scopes.contains(\"sentin8:sys:org:admin\") };\npermit(principal, action == Action::\"bank8:lending:credit:lines:read\", resource) when { principal.scopes.contains(\"sentin8:sys:env:admin\") };\npermit(principal, action == Action::\"bank8:lending:credit:lines:write\", resource) when { principal.scopes.contains(\"bank8:lending:credit:lines:write\") };\npermit(principal, action == Action::\"bank8:lending:credit:lines:write\", resource) when { principal.scopes.contains(\"sentin8:sys:admin\") };\npermit(principal, action == Action::\"bank8:lending:credit:lines:write\", resource) when { principal.scopes.contains(\"sentin8:sys:org:admin\") };\npermit(principal, action == Action::\"bank8:lending:credit:lines:write\", resource) when { principal.scopes.contains(\"sentin8:sys:env:admin\") };\npermit(principal, action == Action::\"bank8:lending:credit:certificates:read\", resource) when { principal.scopes.contains(\"bank8:lending:credit:certificates:read\") };\npermit(principal, action == Action::\"bank8:lending:credit:certificates:read\", resource) when { principal.scopes.contains(\"sentin8:sys:admin\") };\npermit(principal, action == Action::\"bank8:lending:credit:certificates:read\", resource) when { principal.scopes.contains(\"sentin8:sys:org:admin\") };\npermit(principal, action == Action::\"bank8:lending:credit:certificates:read\", resource) when { principal.scopes.contains(\"sentin8:sys:env:admin\") };\npermit(principal, action == Action::\"bank8:lending:credit:certificates:write\", resource) when { principal.scopes.contains(\"bank8:lending:credit:certificates:write\") };\npermit(principal, action == Action::\"bank8:lending:credit:certificates:write\", resource) when { principal.scopes.contains(\"sentin8:sys:admin\") };\npermit(principal, action == Action::\"bank8:lending:credit:certificates:write\", resource) when { principal.scopes.contains(\"sentin8:sys:org:admin\") };\npermit(principal, action == Action::\"bank8:lending:credit:certificates:write\", resource) when { principal.scopes.contains(\"sentin8:sys:env:admin\") };\npermit(principal, action == Action::\"bank8:lending:credit:decisions:write\", resource) when { principal.scopes.contains(\"bank8:lending:credit:decisions:write\") };\npermit(principal, action == Action::\"bank8:lending:credit:decisions:write\", resource) when { principal.scopes.contains(\"sentin8:sys:admin\") };\npermit(principal, action == Action::\"bank8:lending:credit:decisions:write\", resource) when { principal.scopes.contains(\"sentin8:sys:org:admin\") };\npermit(principal, action == Action::\"bank8:lending:credit:decisions:write\", resource) when { principal.scopes.contains(\"sentin8:sys:env:admin\") };\npermit(principal, action == Action::\"bank8:lending:credit:sweeps:read\", resource) when { principal.scopes.contains(\"bank8:lending:credit:sweeps:read\") };\npermit(principal, action == Action::\"bank8:lending:credit:sweeps:read\", resource) when { principal.scopes.contains(\"sentin8:sys:admin\") };\npermit(principal, action == Action::\"bank8:lending:credit:sweeps:read\", resource) when { principal.scopes.contains(\"sentin8:sys:org:admin\") };\npermit(principal, action == Action::\"bank8:lending:credit:sweeps:read\", resource) when { principal.scopes.contains(\"sentin8:sys:env:admin\") };\npermit(principal, action == Action::\"bank8:lending:credit:sweeps:write\", resource) when { principal.scopes.contains(\"bank8:lending:credit:sweeps:write\") };\npermit(principal, action == Action::\"bank8:lending:credit:sweeps:write\", resource) when { principal.scopes.contains(\"sentin8:sys:admin\") };\npermit(principal, action == Action::\"bank8:lending:credit:sweeps:write\", resource) when { principal.scopes.contains(\"sentin8:sys:org:admin\") };\npermit(principal, action == Action::\"bank8:lending:credit:sweeps:write\", resource) when { principal.scopes.contains(\"sentin8:sys:env:admin\") };\npermit(principal, action == Action::\"bank8:lending:credit:draws:read\", resource) when { principal.scopes.contains(\"bank8:lending:credit:draws:read\") };\npermit(principal, action == Action::\"bank8:lending:credit:draws:read\", resource) when { principal.scopes.contains(\"sentin8:sys:admin\") };\npermit(principal, action == Action::\"bank8:lending:credit:draws:read\", resource) when { principal.scopes.contains(\"sentin8:sys:org:admin\") };\npermit(principal, action == Action::\"bank8:lending:credit:draws:read\", resource) when { principal.scopes.contains(\"sentin8:sys:env:admin\") };\npermit(principal, action == Action::\"bank8:lending:credit:collateral:read\", resource) when { principal.scopes.contains(\"bank8:lending:credit:collateral:read\") };\npermit(principal, action == Action::\"bank8:lending:credit:collateral:read\", resource) when { principal.scopes.contains(\"sentin8:sys:admin\") };\npermit(principal, action == Action::\"bank8:lending:credit:collateral:read\", resource) when { principal.scopes.contains(\"sentin8:sys:org:admin\") };\npermit(principal, action == Action::\"bank8:lending:credit:collateral:read\", resource) when { principal.scopes.contains(\"sentin8:sys:env:admin\") };\npermit(principal, action == Action::\"bank8:lending:credit:collateral:write\", resource) when { principal.scopes.contains(\"bank8:lending:credit:collateral:write\") };\npermit(principal, action == Action::\"bank8:lending:credit:collateral:write\", resource) when { principal.scopes.contains(\"sentin8:sys:admin\") };\npermit(principal, action == Action::\"bank8:lending:credit:collateral:write\", resource) when { principal.scopes.contains(\"sentin8:sys:org:admin\") };\npermit(principal, action == Action::\"bank8:lending:credit:collateral:write\", resource) when { principal.scopes.contains(\"sentin8:sys:env:admin\") };\npermit(principal, action == Action::\"bank8:lending:credit:policies:read\", resource) when { principal.scopes.contains(\"bank8:lending:credit:policies:read\") };\npermit(principal, action == Action::\"bank8:lending:credit:policies:read\", resource) when { principal.scopes.contains(\"sentin8:sys:admin\") };\npermit(principal, action == Action::\"bank8:lending:credit:policies:read\", resource) when { principal.scopes.contains(\"sentin8:sys:org:admin\") };\npermit(principal, action == Action::\"bank8:lending:credit:policies:read\", resource) when { principal.scopes.contains(\"sentin8:sys:env:admin\") };\npermit(principal, action == Action::\"bank8:lending:credit:policies:write\", resource) when { principal.scopes.contains(\"bank8:lending:credit:policies:write\") };\npermit(principal, action == Action::\"bank8:lending:credit:policies:write\", resource) when { principal.scopes.contains(\"sentin8:sys:admin\") };\npermit(principal, action == Action::\"bank8:lending:credit:policies:write\", resource) when { principal.scopes.contains(\"sentin8:sys:org:admin\") };\npermit(principal, action == Action::\"bank8:lending:credit:policies:write\", resource) when { principal.scopes.contains(\"sentin8:sys:env:admin\") };\n";
 
 const POLICIES: &[PolicySetDecl] = &[PolicySetDecl {
     policy_set_name: "scope-mirror",
@@ -373,7 +421,10 @@ pub fn print(section: Option<String>) -> anyhow::Result<()> {
             pages: ADMIN_UI_PAGES,
         }),
         sql_migrations: vec![SqlMigration {
-            version: 1,
+            // v2: borrowing base - credit_lines, collateral links/
+            // valuations, LTV policies, certificates, decisions, adjustments,
+            // sweep settings/runs (greenfield re-apply: CREATE IF NOT EXISTS).
+            version: 2,
             name: "init",
             sql: SQL_1_INIT,
         }],

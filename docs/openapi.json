@@ -831,6 +831,46 @@
         ]
       }
     },
+    "/v1/authorisations": {
+      "post": {
+        "tags": [
+          "authorisations"
+        ],
+        "summary": "`POST /v1/authorisations` - the JIT decision.",
+        "description": "Idempotent per (line, external_ref): a re-sent decision returns the\noriginal. The decision is computed against TODAY's certificate; a\nline with no certificate declines (fail closed - an invented limit is\nthe wrong approval). The reservation (the ledger hold) is the\ncaller's transport concern; this endpoint records the decision.",
+        "operationId": "decide",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AuthorisationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthorisationResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Line or certificate not found"
+          }
+        },
+        "security": [
+          {
+            "bank8:lending:credit:authorisations:write": []
+          }
+        ]
+      }
+    },
     "/v1/collateral": {
       "get": {
         "tags": [
@@ -892,6 +932,384 @@
         "security": [
           {
             "bank8:lending:collections:read": []
+          }
+        ]
+      }
+    },
+    "/v1/credit-lines": {
+      "get": {
+        "tags": [
+          "lines"
+        ],
+        "summary": "`GET /v1/credit-lines` - the caller's lines (holder-scoped by the\nRLS policies; a customer sees only their own).",
+        "operationId": "list_lines",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/CreditLineResponse"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Missing bank8:lending:credit:lines:read"
+          }
+        },
+        "security": [
+          {
+            "bank8:lending:credit:lines:read": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "lines"
+        ],
+        "summary": "`POST /v1/credit-lines` - open a line for a customer.",
+        "operationId": "open_line",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OpenLineRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreditLineResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A line already exists for this customer"
+          }
+        },
+        "security": [
+          {
+            "bank8:lending:credit:lines:write": []
+          }
+        ]
+      }
+    },
+    "/v1/credit-lines/{id}": {
+      "get": {
+        "tags": [
+          "lines"
+        ],
+        "summary": "`GET /v1/credit-lines/{id}` - one line.",
+        "operationId": "get_line",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Line id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreditLineResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Line not found"
+          }
+        },
+        "security": [
+          {
+            "bank8:lending:credit:lines:read": []
+          }
+        ]
+      }
+    },
+    "/v1/credit-lines/{id}/certificate": {
+      "get": {
+        "tags": [
+          "certificates"
+        ],
+        "summary": "`GET /v1/credit-lines/{id}/certificate` - today's certificate (or the\nmost recent). The transparency object: the rows render as-is.",
+        "operationId": "get_certificate",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Line id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CertificateResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No certificate yet - run the recompute"
+          }
+        },
+        "security": [
+          {
+            "bank8:lending:credit:certificates:read": []
+          }
+        ]
+      }
+    },
+    "/v1/credit-lines/{id}/readings": {
+      "post": {
+        "tags": [
+          "collateral"
+        ],
+        "summary": "`POST /v1/credit-lines/{id}/readings` - land a collateral reading.",
+        "description": "The reading is immutable input: a new reading is new truth, and the\nnext recompute consumes it. `confidence_low` underwrites at the LOW\nend, never the point estimate.",
+        "operationId": "land_reading",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Line id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ValuationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Reading landed"
+          },
+          "404": {
+            "description": "Line or link not found"
+          }
+        },
+        "security": [
+          {
+            "bank8:lending:credit:collateral:write": []
+          }
+        ]
+      }
+    },
+    "/v1/credit-lines/{id}/recompute": {
+      "post": {
+        "tags": [
+          "certificates"
+        ],
+        "summary": "`POST /v1/credit-lines/{id}/recompute` - issue today's certificate.",
+        "description": "Idempotent per (line, day): a re-run returns the day's existing\ncertificate. The computation itself is the pure function\n(`borrowing_base::compute_certificate`); this handler gathers readings,\napplies the active policy and persists.",
+        "operationId": "recompute_certificate",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Line id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CertificateResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The active policy is invalid"
+          }
+        },
+        "security": [
+          {
+            "bank8:lending:credit:certificates:write": []
+          }
+        ]
+      }
+    },
+    "/v1/credit-lines/{id}/sweeps": {
+      "get": {
+        "tags": [
+          "sweeps"
+        ],
+        "summary": "`GET /v1/credit-lines/{id}/sweeps` - the customer's sweep settings.",
+        "operationId": "list_sweeps",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Line id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SweepSettingResponse"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Line not found"
+          }
+        },
+        "security": [
+          {
+            "bank8:lending:credit:sweeps:read": []
+          }
+        ]
+      }
+    },
+    "/v1/credit-lines/{id}/sweeps/{source}": {
+      "put": {
+        "tags": [
+          "sweeps"
+        ],
+        "summary": "`PUT /v1/credit-lines/{id}/sweeps/{source}` - toggle one sweep source.\nThe customer chooses WHICH sources participate; the waterfall ORDER\nis the engine's policy and is not settable here.",
+        "operationId": "update_sweep",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Line id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "source",
+            "in": "path",
+            "description": "Source key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SweepSettingUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SweepSettingResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Line or source not found"
+          }
+        },
+        "security": [
+          {
+            "bank8:lending:credit:sweeps:write": []
+          }
+        ]
+      }
+    },
+    "/v1/draws": {
+      "get": {
+        "tags": [
+          "draws"
+        ],
+        "summary": "`GET /v1/draws` - the caller's draws (holder-scoped by RLS).",
+        "description": "The per-purchase funding attribution and cost rows. The cost rows are\nprojected from the decision + the certificate at decision time; the\ncash counterfactual is the engine's spread computation, recorded\nwith the draw.",
+        "operationId": "list_draws",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/DrawResponse"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated"
+          }
+        },
+        "security": [
+          {
+            "bank8:lending:credit:draws:read": []
           }
         ]
       }
@@ -1840,6 +2258,47 @@
         ]
       }
     },
+    "/v1/ltv-policies/{name}": {
+      "put": {
+        "tags": [
+          "policies"
+        ],
+        "summary": "`PUT /v1/ltv-policies/{name}` - upsert an LTV policy draft.",
+        "description": "The ladder is data. Validation is at write here (the shape), and the\nrecompute refuses a semantically invalid ladder (ceiling outside\n(0,1]).",
+        "operationId": "upsert_policy",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Policy name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpsertPolicyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Policy upserted (draft)"
+          }
+        },
+        "security": [
+          {
+            "bank8:lending:credit:policies:write": []
+          }
+        ]
+      }
+    },
     "/v1/schedule-templates": {
       "get": {
         "tags": [
@@ -2148,6 +2607,91 @@
           }
         }
       },
+      "AuthorisationRequest": {
+        "type": "object",
+        "description": "The JIT authorization request. `external_ref` is the idempotency\nreference: a re-sent decision returns the original, never a second.",
+        "required": [
+          "line_id",
+          "external_ref",
+          "amount"
+        ],
+        "properties": {
+          "allow_partial": {
+            "type": "boolean",
+            "description": "Whether a partial approval is permitted for this authorization."
+          },
+          "amount": {
+            "type": "string"
+          },
+          "external_ref": {
+            "type": "string"
+          },
+          "line_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "merchant": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The merchant name - recorded with the decision so the customer's\nper-purchase view shows WHERE the money went, not only how much."
+          }
+        }
+      },
+      "AuthorisationResponse": {
+        "type": "object",
+        "description": "One authorization decision as the API returns it.",
+        "required": [
+          "id",
+          "line_id",
+          "external_ref",
+          "outcome",
+          "approved_amount",
+          "certificate_id",
+          "latency_ms"
+        ],
+        "properties": {
+          "approved_amount": {
+            "type": "string"
+          },
+          "certificate_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "decline_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "external_ref": {
+            "type": "string",
+            "description": "The caller's idempotency reference."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "latency_ms": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "line_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "outcome": {
+            "type": "string"
+          },
+          "tranche": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "ButtonType": {
         "type": "string",
         "description": "Button visual style.",
@@ -2158,6 +2702,49 @@
           "ghost",
           "link"
         ]
+      },
+      "CertificateResponse": {
+        "type": "object",
+        "description": "A certificate with its plain-language breakdown.",
+        "required": [
+          "id",
+          "line_id",
+          "as_of",
+          "credit_limit",
+          "drawn",
+          "held",
+          "available",
+          "rows"
+        ],
+        "properties": {
+          "as_of": {
+            "type": "string",
+            "format": "date"
+          },
+          "available": {
+            "type": "string"
+          },
+          "credit_limit": {
+            "type": "string"
+          },
+          "drawn": {
+            "type": "string"
+          },
+          "held": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "line_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "rows": {
+            "description": "[{key, label, amount}] ordered, ending at `available`."
+          }
+        }
       },
       "ChartType": {
         "type": "string",
@@ -2491,6 +3078,38 @@
           }
         }
       },
+      "CreditLineResponse": {
+        "type": "object",
+        "description": "── Wire shapes (the generic credit-line contract, SDK-published) ──────\nA credit line as the API returns it.",
+        "required": [
+          "id",
+          "customer_id",
+          "status",
+          "denomination"
+        ],
+        "properties": {
+          "card_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "customer_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "denomination": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
       "DecideApplicationRequest": {
         "type": "object",
         "description": "Decision request.",
@@ -2556,6 +3175,45 @@
             "description": "Customer account the principal lands in."
           },
           "reference": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "DrawResponse": {
+        "type": "object",
+        "description": "A draw as the API returns it (the transparency view's row).",
+        "required": [
+          "id",
+          "line_id",
+          "amount",
+          "at"
+        ],
+        "properties": {
+          "amount": {
+            "type": "string"
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "line_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "tranche": {
             "type": [
               "string",
               "null"
@@ -2961,6 +3619,51 @@
           }
         }
       },
+      "LtvEntryBody": {
+        "type": "object",
+        "description": "One ladder entry.",
+        "required": [
+          "class",
+          "ltv"
+        ],
+        "properties": {
+          "cap_pct": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "class": {
+            "type": "string"
+          },
+          "ltv": {
+            "type": "string"
+          }
+        }
+      },
+      "LtvPolicyBody": {
+        "type": "object",
+        "description": "The policy body: the ladder + the hard rules.",
+        "required": [
+          "entries",
+          "combined_ceiling"
+        ],
+        "properties": {
+          "combined_ceiling": {
+            "type": "string"
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LtvEntryBody"
+            }
+          },
+          "stale_after_hours": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
       "MovementAck": {
         "type": "object",
         "description": "Ack for a money movement.",
@@ -2992,6 +3695,29 @@
             "format": "uuid"
           },
           "status": {
+            "type": "string"
+          }
+        }
+      },
+      "OpenLineRequest": {
+        "type": "object",
+        "description": "Open a credit line for a customer.",
+        "required": [
+          "customer_id",
+          "denomination"
+        ],
+        "properties": {
+          "card_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "customer_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "denomination": {
             "type": "string"
           }
         }
@@ -4089,6 +4815,50 @@
           }
         ]
       },
+      "SweepSettingResponse": {
+        "type": "object",
+        "description": "One sweep setting.",
+        "required": [
+          "source",
+          "label",
+          "enabled"
+        ],
+        "properties": {
+          "cap": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "label": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          }
+        }
+      },
+      "SweepSettingUpdate": {
+        "type": "object",
+        "description": "Toggle one sweep source.",
+        "required": [
+          "enabled"
+        ],
+        "properties": {
+          "cap": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          }
+        }
+      },
       "TestPolicySetBody": {
         "type": "object",
         "description": "`POST /v1/admin/policy-sets/{name}/test` body.",
@@ -4141,6 +4911,49 @@
           "center",
           "right"
         ]
+      },
+      "UpsertPolicyRequest": {
+        "type": "object",
+        "description": "Upsert an LTV policy (the authored ladder). `name` rides the path, not\nthe body - the body carries only the ladder.",
+        "required": [
+          "parameters"
+        ],
+        "properties": {
+          "parameters": {
+            "$ref": "#/components/schemas/LtvPolicyBody"
+          }
+        }
+      },
+      "ValuationRequest": {
+        "type": "object",
+        "description": "Land a collateral reading (a feed or an audited manual re-valuation).",
+        "required": [
+          "source_kind",
+          "source_ref",
+          "value",
+          "observed_at"
+        ],
+        "properties": {
+          "confidence_low": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "observed_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "source_kind": {
+            "type": "string"
+          },
+          "source_ref": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        }
       },
       "WidgetButton": {
         "type": "object",

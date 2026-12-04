@@ -34,6 +34,8 @@ use crate::domain::{
 };
 use crate::policy::Engine;
 
+pub mod borrowing_base;
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<LendingConfig>,
@@ -1893,7 +1895,7 @@ pub async fn repay_loan(
         .map_err(crate::errors::err_db)?;
     }
 
-    // ── Revolving restoration (ABC-3) ─────────────────────────────────
+    // ── Revolving restoration ─────────────────────────────────
     // On a revolving (interest_only) product, a principal repayment
     // restores availability: availability is commitment - drawn, so the
     // drawn figure goes DOWN by the principal repaid and the same

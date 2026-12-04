@@ -162,11 +162,37 @@ pub async fn seed_env(pool: &PgPool, env_id: Uuid) -> anyhow::Result<()> {
         created += 1;
     }
 
+    // Borrowing base: a DRAFT LTV ladder - the shape an operator authors
+    // before deciding values. It ships DRAFT, never active: the LTV values
+    // are the operator's product decision (the private IP), and bank8
+    // never ships someone else's risk appetite as a default.
+    // The sweep-source CATALOG is a code constant (see
+    // handlers::borrowing_base::SWEEP_SOURCES): per-line settings copy
+    // from it when a line opens, so there is no env-level template row
+    // to seed here.
+    let policy_seeded = sqlx::query(
+        r#"INSERT INTO credit_ltv_policies (env_id, name, status, parameters)
+           VALUES ($1, 'draft-ladder', 'draft', $2::jsonb)
+           ON CONFLICT (env_id, name) DO UPDATE SET name = EXCLUDED.name"#,
+    )
+    .bind(env_id)
+    .bind(serde_json::json!([
+        {"class": "securities", "ltv": "0.50", "cap_pct": null},
+        {"class": "property", "ltv": "0.75", "cap_pct": null},
+        {"class": "cash", "ltv": "1.00", "cap_pct": null},
+        {"stale_after_hours": 24},
+        {"combined_ceiling": null}
+    ]))
+    .execute(&mut *tx)
+    .await?;
+    let policy_rows = policy_seeded.rows_affected();
+
     tx.commit().await?;
     tracing::info!(
         env_id = %env_id,
         products = created,
-        "env-init: loan products seeded"
+        ltv_policy = policy_rows,
+        "env-init: loan products + borrowing base seeded"
     );
     Ok(())
 }

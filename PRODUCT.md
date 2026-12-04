@@ -77,6 +77,7 @@ below is the only correct one and must not be inverted:
 | Schedules | generation and revisions | `bank8:lending:schedules:*` |
 | Collections | delinquency, worklist | `bank8:lending:collections:*` |
 | Collateral | collateral and guarantors | `bank8:lending:collateral:*` |
+| Credit lines | borrowing-base lines, certificates, decisions, sweeps, draws | `bank8:lending:credit:*` |
 
 ## Further reading
 

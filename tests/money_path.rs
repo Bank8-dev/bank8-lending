@@ -94,7 +94,10 @@ async fn tenant_tx<'c>(
     env_id: Uuid,
 ) -> sqlx::Transaction<'c, sqlx::Postgres> {
     let mut tx = pool.begin().await.expect("tx");
-    sqlx::query("SELECT sentin8_set_tenant_context($1, NULL, 'm2m', 'holder:view-all', false, false, false, NULL, 'ledger')")
+    // The ledger's accounts_select policy spells the scope with the full
+    // platform prefix (`sentin8:holder:view-all`); a stripped spelling
+    // leaves every select arm false and the inserted rows invisible.
+    sqlx::query("SELECT sentin8_set_tenant_context($1, NULL, 'm2m', 'sentin8:holder:view-all', false, false, false, NULL, 'ledger')")
         .bind(env_id)
         .execute(&mut *tx)
         .await

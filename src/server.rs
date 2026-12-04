@@ -140,6 +140,45 @@ pub fn routes(router: axum::Router<AppState>, state: AppState) -> axum::Router<A
             "/v1/loans/{id}/reduce-commitment",
             post(handlers::reduce_commitment),
         )
+        // ── Borrowing base ────────────────────────────────────────
+        // The credit-decisioning surface: the daily certificate, the JIT
+        // decision, the sweep. The card product's engine - open, like the
+        // amortization engine beside it; the authored policy VALUES are
+        // the operator's data, never bank8 defaults.
+        .route(
+            "/v1/credit-lines",
+            get(handlers::borrowing_base::list_lines).post(handlers::borrowing_base::open_line),
+        )
+        .route(
+            "/v1/credit-lines/{id}",
+            get(handlers::borrowing_base::get_line),
+        )
+        .route(
+            "/v1/credit-lines/{id}/certificate",
+            get(handlers::borrowing_base::get_certificate),
+        )
+        .route(
+            "/v1/credit-lines/{id}/recompute",
+            post(handlers::borrowing_base::recompute_certificate),
+        )
+        .route("/v1/authorisations", post(handlers::borrowing_base::decide))
+        .route(
+            "/v1/credit-lines/{id}/sweeps",
+            get(handlers::borrowing_base::list_sweeps),
+        )
+        .route(
+            "/v1/credit-lines/{id}/sweeps/{source}",
+            axum::routing::put(handlers::borrowing_base::update_sweep),
+        )
+        .route("/v1/draws", get(handlers::borrowing_base::list_draws))
+        .route(
+            "/v1/credit-lines/{id}/readings",
+            post(handlers::borrowing_base::land_reading),
+        )
+        .route(
+            "/v1/ltv-policies/{name}",
+            axum::routing::put(handlers::borrowing_base::upsert_policy),
+        )
         // ── Collateral and coverage ────────────────────────────────────
         .route(
             "/v1/loans/{id}/collateral",
