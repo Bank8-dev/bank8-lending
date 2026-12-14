@@ -23,7 +23,7 @@ use axum::{
     Json,
 };
 use rust_decimal::Decimal;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -194,6 +194,42 @@ pub const SWEEP_SOURCES: &[(&str, &str)] = &[
     ("salary", "Salary deposits"),
     ("card_spending", "Card spending repayments"),
 ];
+
+/// The sweep-source catalog a line should copy when it opens.
+///
+/// A deployment's own vocabulary lives in `credit_sweep_catalog` (seeded
+/// from its policy pack at enrolment), and that is the source of truth: a
+/// bank decides which sources it offers its customers. The built-in
+/// `SWEEP_SOURCES` pair is only the FALLBACK for an environment that
+/// declares none, so the open engine stays useful before any pack lands and
+/// an existing deployment behaves exactly as before.
+///
+/// Runs on the caller's connection (the tenant context is already set), so
+/// the read is env-scoped by row-level security like every other query.
+async fn load_sweep_catalog(
+    conn: &mut sqlx::PgConnection,
+    env_id: Uuid,
+) -> Result<Vec<(String, String)>, sqlx::Error> {
+    let rows = sqlx::query(
+        r#"SELECT source, label
+             FROM credit_sweep_catalog
+            WHERE env_id = $1
+            ORDER BY display_order, source"#,
+    )
+    .bind(env_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    if rows.is_empty() {
+        return Ok(SWEEP_SOURCES
+            .iter()
+            .map(|(s, l)| (s.to_string(), l.to_string()))
+            .collect());
+    }
+    Ok(rows
+        .iter()
+        .map(|r| (r.get::<String, _>("source"), r.get::<String, _>("label")))
+        .collect())
+}
 
 /// The env a CLI/platform caller targets (`?target_env_id=<uuid>`) - the
 /// platform-wide tenancy contract (the ledger's `contracts.rs` is the
@@ -409,12 +445,16 @@ pub async fn open_line(
         other => err_db(other),
     })?;
 
-    // The new line's sweep settings copy from the catalog, disabled: the
+    // The new line's sweep settings copy from the CATALOG, disabled: the
     // customer's list renders every source with its label, and toggling
-    // is a single UPDATE rather than a 404-then-create hop. A catalog row
-    // here never duplicates: the line was just created, the UNIQUE
-    // (line_id, source) key is fresh.
-    for (source, label) in SWEEP_SOURCES {
+    // is a single UPDATE rather than a 404-then-create hop. The catalog is
+    // the deployment's own vocabulary when it declared one, and the
+    // built-in pair otherwise. A catalog row here never duplicates: the
+    // line was just created, so the UNIQUE (line_id, source) key is fresh.
+    let catalog = load_sweep_catalog(&mut tx, a.env_id())
+        .await
+        .map_err(err_db)?;
+    for (source, label) in &catalog {
         sqlx::query(
             r#"INSERT INTO credit_sweep_settings
                  (env_id, line_id, source, label, enabled)
@@ -1057,8 +1097,147 @@ pub async fn update_sweep(
     }))
 }
 
-// ── Draws (the transparency view) ─────────────────────────────────────────
+// ── The deployment's sweep catalog ────────────────────────────────────────
 
+/// One entry in a deployment's sweep-source catalog.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SweepCatalogEntry {
+    /// The source key a customer toggles (`dividends`, `payroll`, ...).
+    pub source: String,
+    /// The label the customer reads.
+    pub label: String,
+    /// Whether a new line starts with this source participating.
+    pub enabled_by_default: bool,
+    /// Display order in the customer's list.
+    pub display_order: i32,
+}
+
+/// The body of a catalog upsert: the deployment's whole vocabulary.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SweepCatalogReplace {
+    pub sources: Vec<SweepCatalogEntry>,
+}
+
+/// `GET /v1/credit-sweeps/catalog` - the sweep vocabulary this deployment
+/// offers.
+#[utoipa::path(
+    get,
+    path = "/v1/credit-sweeps/catalog",
+    responses(
+        (status = 200, body = [SweepCatalogEntry]),
+        (status = 401, description = "Not authenticated"),
+    ),
+    security(("bank8:lending:credit:sweeps:read" = [])),
+    tag = "sweeps",
+)]
+pub async fn list_sweep_catalog(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<SweepCatalogEntry>>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:lending:credit:sweeps:read"),
+    )
+    .await?;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut conn, a.env_id()).await;
+    let rows = sqlx::query(
+        r#"SELECT source, label, enabled_by_default, display_order
+             FROM credit_sweep_catalog
+            WHERE env_id = $1
+            ORDER BY display_order, source"#,
+    )
+    .bind(a.env_id())
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(err_db)?;
+    conn.commit().await.map_err(err_db)?;
+    Ok(Json(
+        rows.iter()
+            .map(|r| SweepCatalogEntry {
+                source: r.get("source"),
+                label: r.get("label"),
+                enabled_by_default: r.get("enabled_by_default"),
+                display_order: r.get("display_order"),
+            })
+            .collect(),
+    ))
+}
+
+/// `PUT /v1/credit-sweeps/catalog` - declare the deployment's sweep
+/// vocabulary (the policy pack applies its sources here at enrolment).
+///
+/// The write REPLACES the environment's catalog in one transaction: the
+/// body is the whole vocabulary, so a source dropped from the pack is
+/// dropped here too. Lines already open keep their own settings - this
+/// table governs what a NEW line copies, never a live customer's opt-in.
+#[utoipa::path(
+    put,
+    path = "/v1/credit-sweeps/catalog",
+    request_body = SweepCatalogReplace,
+    responses(
+        (status = 200, body = [SweepCatalogEntry]),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Missing the sweeps write scope"),
+    ),
+    security(("bank8:lending:credit:sweeps:write" = [])),
+    tag = "sweeps",
+)]
+pub async fn replace_sweep_catalog(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SweepCatalogReplace>,
+) -> Result<Json<Vec<SweepCatalogEntry>>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:lending:credit:sweeps:write"),
+    )
+    .await?;
+    let mut tx = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut tx, a.env_id()).await;
+    sqlx::query("DELETE FROM credit_sweep_catalog WHERE env_id = $1")
+        .bind(a.env_id())
+        .execute(&mut *tx)
+        .await
+        .map_err(err_db)?;
+    for (order, entry) in req.sources.iter().enumerate() {
+        let source = entry.source.trim();
+        if source.is_empty() {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "every sweep source needs a key".into(),
+            ));
+        }
+        sqlx::query(
+            r#"INSERT INTO credit_sweep_catalog
+                 (env_id, source, label, enabled_by_default, display_order)
+               VALUES ($1, $2, $3, $4, $5)"#,
+        )
+        .bind(a.env_id())
+        .bind(source)
+        .bind(entry.label.trim())
+        .bind(entry.enabled_by_default)
+        // The body's order is the display order; an explicit value wins.
+        .bind(if entry.display_order == 0 {
+            order as i32
+        } else {
+            entry.display_order
+        })
+        .execute(&mut *tx)
+        .await
+        .map_err(err_db)?;
+    }
+    tx.commit().await.map_err(err_db)?;
+    list_sweep_catalog(State(state), headers).await
+}
+
+// ── Draws (the transparency view) ─────────────────────────────────────────
 /// `GET /v1/draws` - the caller's draws (holder-scoped by RLS).
 ///
 /// The per-purchase funding attribution and cost rows. The cost rows are

@@ -170,6 +170,13 @@ pub fn routes(router: axum::Router<AppState>, state: AppState) -> axum::Router<A
             "/v1/credit-lines/{id}/sweeps/{source}",
             axum::routing::put(handlers::borrowing_base::update_sweep),
         )
+        // The deployment's sweep vocabulary: what a NEW line copies. A
+        // policy pack applies its sources here at enrolment.
+        .route(
+            "/v1/credit-sweeps/catalog",
+            get(handlers::borrowing_base::list_sweep_catalog)
+                .put(handlers::borrowing_base::replace_sweep_catalog),
+        )
         .route("/v1/draws", get(handlers::borrowing_base::list_draws))
         .route(
             "/v1/credit-lines/{id}/readings",

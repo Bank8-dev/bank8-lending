@@ -166,32 +166,68 @@ pub async fn seed_env(pool: &PgPool, env_id: Uuid) -> anyhow::Result<()> {
     // before deciding values. It ships DRAFT, never active: the LTV values
     // are the operator's product decision (the private IP), and bank8
     // never ships someone else's risk appetite as a default.
-    // The sweep-source CATALOG is a code constant (see
-    // handlers::borrowing_base::SWEEP_SOURCES): per-line settings copy
-    // from it when a line opens, so there is no env-level template row
-    // to seed here.
+    //
+    // The parameters are the ENGINE's own type (an object with `entries`,
+    // `combined_ceiling`, `stale_after_hours`), because that is what the
+    // recompute parses: a seed written as a list of loose objects was
+    // stored happily and then failed at the first recompute with "the
+    // active policy is malformed". A seed that cannot be consumed is not a
+    // seed. The ceiling is a conservative fraction, not a null, because
+    // the engine (correctly) refuses a policy whose ceiling is not in
+    // (0, 1] - it is a DRAFT for the operator to review and replace.
     let policy_seeded = sqlx::query(
         r#"INSERT INTO credit_ltv_policies (env_id, name, status, parameters)
            VALUES ($1, 'draft-ladder', 'draft', $2::jsonb)
-           ON CONFLICT (env_id, name) DO UPDATE SET name = EXCLUDED.name"#,
+           ON CONFLICT (env_id, name) DO UPDATE
+             SET parameters = EXCLUDED.parameters,
+                 updated_at = now()
+             WHERE credit_ltv_policies.status = 'draft'"#,
     )
     .bind(env_id)
-    .bind(serde_json::json!([
-        {"class": "securities", "ltv": "0.50", "cap_pct": null},
-        {"class": "property", "ltv": "0.75", "cap_pct": null},
-        {"class": "cash", "ltv": "1.00", "cap_pct": null},
-        {"stale_after_hours": 24},
-        {"combined_ceiling": null}
-    ]))
+    .bind(serde_json::json!({
+        "entries": [
+            {"class": "securities", "ltv": "0.50", "cap_pct": null},
+            {"class": "property", "ltv": "0.75", "cap_pct": null},
+            {"class": "cash", "ltv": "1.00", "cap_pct": null}
+        ],
+        "combined_ceiling": "0.50",
+        "stale_after_hours": 24
+    }))
     .execute(&mut *tx)
     .await?;
     let policy_rows = policy_seeded.rows_affected();
+
+    // The sweep-source CATALOG the deployment offers. A deployment declares
+    // its product vocabulary (a policy pack, applied at enrolment); the open
+    // engine's built-in pair is only the fallback when nothing is declared.
+    // `ON CONFLICT DO NOTHING` keeps a re-seed from overwriting a catalog an
+    // operator has since curated.
+    let mut catalog_rows = 0u64;
+    for (order, (source, label)) in crate::handlers::borrowing_base::SWEEP_SOURCES
+        .iter()
+        .enumerate()
+    {
+        catalog_rows += sqlx::query(
+            r#"INSERT INTO credit_sweep_catalog
+                 (env_id, source, label, enabled_by_default, display_order)
+               VALUES ($1, $2, $3, false, $4)
+               ON CONFLICT (env_id, source) DO NOTHING"#,
+        )
+        .bind(env_id)
+        .bind(source)
+        .bind(label)
+        .bind(order as i32)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    }
 
     tx.commit().await?;
     tracing::info!(
         env_id = %env_id,
         products = created,
         ltv_policy = policy_rows,
+        sweep_catalog = catalog_rows,
         "env-init: loan products + borrowing base seeded"
     );
     Ok(())

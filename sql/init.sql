@@ -579,6 +579,25 @@ CREATE TABLE IF NOT EXISTS lending.credit_sweep_runs (
     UNIQUE (line_id, run_date)
 );
 
+-- The sweep-source CATALOG a deployment offers its customers. This is
+-- product vocabulary (a bank decides which sources it lets a customer
+-- sweep from), so it is env-scoped DATA, not a compiled constant: a
+-- deployment's policy pack declares its sources here at enrolment, and the
+-- open engine's built-in catalog is only the fallback when an environment
+-- declares none. Order is display order; the waterfall itself is engine
+-- policy and is not settable here.
+CREATE TABLE IF NOT EXISTS lending.credit_sweep_catalog (
+    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    env_id          UUID NOT NULL,
+    source          TEXT NOT NULL,
+    label           TEXT NOT NULL,
+    enabled_by_default BOOLEAN NOT NULL DEFAULT false,
+    display_order   INT NOT NULL DEFAULT 0,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (env_id, source)
+);
+
 -- ── Env-scoped RLS (every table) ─────────────────────────────────────────
 DO $$
 DECLARE t TEXT;
@@ -592,7 +611,8 @@ BEGIN
         'syndication_shares','syndication_allocations',
         'credit_lines','credit_collateral_links','credit_collateral_valuations',
         'credit_ltv_policies','borrowing_base_certificates','credit_decisions',
-        'credit_line_adjustments','credit_sweep_settings','credit_sweep_runs'
+        'credit_line_adjustments','credit_sweep_settings','credit_sweep_runs',
+        'credit_sweep_catalog'
     ] LOOP
         EXECUTE format('ALTER TABLE lending.%I ENABLE ROW LEVEL SECURITY', t);
         EXECUTE format('ALTER TABLE lending.%I FORCE ROW LEVEL SECURITY', t);
