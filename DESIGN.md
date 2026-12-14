@@ -252,9 +252,10 @@ Rules the capture enforces (each is a test):
 3. **The settled amount is inside the decision.** A capture for more than
    the decision approved is refused.
 4. **The draw posts from the line's account.** The money moves from the
-   ledger account bound to the line to the customer's destination
-   account, through the ledger's public API. Lending holds no
-   cross-schema grant and moves no money any other way.
+   ledger account bound to the line to the acquirer's settlement
+   account, which is owed the purchase, through the ledger's public API.
+   Lending holds no cross-schema grant and moves no money any other
+   way.
 5. **Every draw names its decision and its certificate.** The draw is
    the decision made concrete, and a dispute reads the limit that was
    enforced.

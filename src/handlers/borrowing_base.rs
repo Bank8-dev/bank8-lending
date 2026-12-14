@@ -756,14 +756,15 @@ pub async fn recompute_certificate(
     // editing a number. The read fails closed: an unreachable ledger refuses
     // the recompute rather than letting a stale figure stand in.
     //
-    // `drawn` is the line's approved decisions - the record this service
-    // already treats as the draw (see `list_draws`). The capture step turns
-    // a decision into a posted draw; once it lands, this sum reads the draw
-    // records it creates.
+    // `drawn` is the sum of the line's POSTED draws, not its approved
+    // decisions. A decision is drawn for what settled, which can be less
+    // than it approved, so summing approvals would overstate the figure.
+    // A draw is counted only once its posting is recorded: a draw claimed
+    // but not yet posted has moved no money and must not consume the limit.
     let held = live_held(&state, env_id, account_id, &denomination).await?;
     let drawn: Decimal = sqlx::query_scalar(
-        r#"SELECT COALESCE(SUM(approved_amount), 0) FROM credit_decisions
-            WHERE line_id = $1 AND env_id = $2 AND outcome IN ('approve', 'approve_partial')"#,
+        r#"SELECT COALESCE(SUM(drawn_amount), 0) FROM credit_decisions
+            WHERE line_id = $1 AND env_id = $2 AND draw_posting_id IS NOT NULL"#,
     )
     .bind(id)
     .bind(env_id)
@@ -1196,12 +1197,14 @@ pub async fn record_decision_hold(
 // ── Capture and the draw ─────────────────────────────────────────────────
 
 /// A presentment of an approved decision: the purchase settled, for this
-/// amount, into the customer's account.
+/// amount, into the acquirer's settlement account.
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CaptureDecisionRequest {
     /// The amount that actually settled, which must sit inside the decision.
     pub settled_amount: Decimal,
-    /// The customer's account the draw lands in.
+    /// The acquirer's settlement account the draw lands in. A card draw funds
+    /// the customer's purchase, so the money is owed to the party that
+    /// presented it, not to the customer.
     pub destination_account_id: Uuid,
     /// The acquirer's reference for this presentment, and the ledger's
     /// idempotency key: a re-send finds the posting rather than posting twice.
@@ -1322,7 +1325,7 @@ pub async fn capture_decision(
 
     // The source of funds is never taken from the request: it is the
     // line's own funding account, bound when the line opened. Only the
-    // destination (the customer's account) is the caller's to name.
+    // destination (the acquirer's settlement account) is the caller's to name.
     let account_id: Uuid = row.get("account_id");
     let denomination: String = row.get("denomination");
 
@@ -1353,7 +1356,8 @@ pub async fn capture_decision(
         ));
     }
 
-    // Post the draw: the line's funding account to the customer's account.
+    // Post the draw: the line's funding account to the acquirer's settlement
+    // account, which is owed the purchase.
     let idempotency_key = format!(
         "credit-draw:{id}:{}",
         req.capture_ref.as_deref().unwrap_or("capture")
@@ -1719,12 +1723,14 @@ pub async fn list_draws(
     .await?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
     set_tenant_context(&mut conn, a.env_id()).await;
-    // Approved authorisations ARE the draws: every approve/approve_partial
-    // decision with an amount is a purchase funded by the line. The merchant
-    // name rides the decision's event payload (the transparency view's
-    // WHERE-did-the-money-go).
+    // A draw is a POSTED draw, at the amount that settled: the customer's
+    // list must reconcile with the certificate, which counts the same
+    // rows. An approval not yet drawn is a reservation, not a draw, and a
+    // draw that settled for less than it approved shows the settled figure.
+    // The merchant name rides the decision's event payload (the
+    // transparency view's WHERE-did-the-money-go).
     let rows = sqlx::query(
-        r#"SELECT d.id, d.line_id, d.amount, d.decided_at, d.tranche,
+        r#"SELECT d.id, d.line_id, d.drawn_amount AS amount, d.decided_at, d.tranche,
                   e.payload->>'merchant' AS merchant
              FROM credit_decisions d
              JOIN LATERAL (
@@ -1733,7 +1739,7 @@ pub async fn list_draws(
                   AND payload->>'decision_id' = d.id::text
                 ORDER BY created_at DESC LIMIT 1
              ) e ON true
-            WHERE d.env_id = $1 AND d.outcome IN ('approve', 'approve_partial')
+            WHERE d.env_id = $1 AND d.draw_posting_id IS NOT NULL
             ORDER BY d.decided_at DESC LIMIT 200"#,
     )
     .bind(a.env_id())

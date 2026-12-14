@@ -40,7 +40,7 @@
 | 11 | Borrowing base: certificates | The collateral-driven daily limit for a credit line - one certificate per (line, day), immutable after issue, with a plain-language breakdown of every tranche ending at the available figure |
 | 12 | Borrowing base: JIT authorization | Sub-second approve / partial / decline at the point of spend, each decision carrying the certificate it enforced - a decision that cannot be traced to its limit cannot be defended |
 | 13 | Borrowing base: sweeps | Configurable repayment sweeps from declared sources (salary, card spending), participation off by default, idempotent per (line, day) |
-| 14 | Borrowing base: capture and draw | An approved authorization reserves; the settled purchase is drawn. When the purchase settles, the approved decision becomes a draw for the settled amount, posted from the line's funding account to the customer's account; a decision is drawn at most once |
+| 14 | Borrowing base: capture and draw | An approved authorization reserves; the settled purchase is drawn. When the purchase settles, the approved decision becomes a draw for the settled amount, posted from the line's funding account to the acquirer's settlement account; a decision is drawn at most once |
 | 15 | Domain events | `bank8:lending:*` family (application, loan, repayment, accrual, delinquency, restructure, write-off, credit line, certificate, authorization, sweep) |
 | 15 | Health & ops | Health endpoint, metrics, audit journal |
 
