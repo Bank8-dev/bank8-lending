@@ -162,6 +162,18 @@ pub fn routes(router: axum::Router<AppState>, state: AppState) -> axum::Router<A
             post(handlers::borrowing_base::recompute_certificate),
         )
         .route("/v1/authorisations", post(handlers::borrowing_base::decide))
+        // The switch records the hold an approved decision reserved (DESIGN.md
+        // "Capture and the draw").
+        .route(
+            "/v1/authorisations/{id}/hold",
+            post(handlers::borrowing_base::record_decision_hold),
+        )
+        // A settled purchase turns an approved decision into a draw
+        // (DESIGN.md "Capture and the draw").
+        .route(
+            "/v1/authorisations/{id}/capture",
+            post(handlers::borrowing_base::capture_decision),
+        )
         .route(
             "/v1/credit-lines/{id}/sweeps",
             get(handlers::borrowing_base::list_sweeps),

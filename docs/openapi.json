@@ -871,6 +871,125 @@
         ]
       }
     },
+    "/v1/authorisations/{id}/capture": {
+      "post": {
+        "tags": [
+          "decisions"
+        ],
+        "summary": "`POST /v1/authorisations/{id}/capture` - turn an approved decision into\na draw.",
+        "description": "The draw is claimed on the decision BEFORE the money moves, with a\nguarded update that admits one draw per decision, and the posting is\nrecorded afterwards. A capture retried after a crash therefore finds\nthe claim and answers with the recorded draw instead of posting twice;\nthe ledger's own idempotency backs the same guarantee on its side.",
+        "operationId": "capture_decision",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Decision id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CaptureDecisionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The draw",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaptureDecisionResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing bank8:lending:credit:decisions:write"
+          },
+          "404": {
+            "description": "Decision not found"
+          },
+          "409": {
+            "description": "The decision cannot be drawn, or the amount is outside it"
+          },
+          "503": {
+            "description": "The ledger transport is unavailable; nothing was drawn"
+          }
+        },
+        "security": [
+          {
+            "bank8:lending:credit:decisions:write": []
+          }
+        ]
+      }
+    },
+    "/v1/authorisations/{id}/hold": {
+      "post": {
+        "tags": [
+          "decisions"
+        ],
+        "summary": "`POST /v1/authorisations/{id}/hold` - record the hold an approved\ndecision reserved.",
+        "description": "A declined decision reserved nothing, so it cannot carry a hold. A\ndecision that already carries one keeps the hold it has: the first\nconfirmed hold is the reservation, and a later one would be a second\nreservation nobody asked for.",
+        "operationId": "record_decision_hold",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Decision id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecordHoldRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The decision with its hold",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthorisationResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing bank8:lending:credit:decisions:write"
+          },
+          "404": {
+            "description": "Decision not found"
+          },
+          "409": {
+            "description": "The decision is declined or already carries a hold"
+          }
+        },
+        "security": [
+          {
+            "bank8:lending:credit:decisions:write": []
+          }
+        ]
+      }
+    },
     "/v1/collateral": {
       "get": {
         "tags": [
@@ -2737,6 +2856,64 @@
           "link"
         ]
       },
+      "CaptureDecisionRequest": {
+        "type": "object",
+        "description": "A presentment of an approved decision: the purchase settled, for this\namount, into the customer's account.",
+        "required": [
+          "settled_amount",
+          "destination_account_id"
+        ],
+        "properties": {
+          "capture_ref": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The acquirer's reference for this presentment, and the ledger's\nidempotency key: a re-send finds the posting rather than posting twice."
+          },
+          "destination_account_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The customer's account the draw lands in."
+          },
+          "settled_amount": {
+            "type": "string",
+            "description": "The amount that actually settled, which must sit inside the decision."
+          }
+        }
+      },
+      "CaptureDecisionResponse": {
+        "type": "object",
+        "description": "The draw a capture produced.",
+        "required": [
+          "decision_id",
+          "line_id",
+          "certificate_id",
+          "drawn_amount",
+          "draw_posting_id"
+        ],
+        "properties": {
+          "certificate_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "decision_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "draw_posting_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "drawn_amount": {
+            "type": "string"
+          },
+          "line_id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
       "CertificateResponse": {
         "type": "object",
         "description": "A certificate with its plain-language breakdown.",
@@ -3118,10 +3295,16 @@
         "required": [
           "id",
           "customer_id",
+          "account_id",
           "status",
           "denomination"
         ],
         "properties": {
+          "account_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The ledger account that funds the line."
+          },
           "card_id": {
             "type": [
               "string",
@@ -3738,9 +3921,15 @@
         "description": "Open a credit line for a customer.",
         "required": [
           "customer_id",
+          "account_id",
           "denomination"
         ],
         "properties": {
+          "account_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The ledger account that funds the line. Holds on it reserve against\nthe line and a draw posts from it, so a line cannot open without one."
+          },
           "card_id": {
             "type": [
               "string",
@@ -4100,6 +4289,19 @@
           },
           "new_annual_rate": {
             "type": "string"
+          }
+        }
+      },
+      "RecordHoldRequest": {
+        "type": "object",
+        "description": "A request to record the hold an approved decision reserved. The switch\nplaces the hold after this service answers, so the reference lands on\nthe decision in a second, narrow step rather than being guessed at the\nmoment of the decision.",
+        "required": [
+          "hold_id"
+        ],
+        "properties": {
+          "hold_id": {
+            "type": "string",
+            "description": "The ledger hold that reserves the approved amount."
           }
         }
       },

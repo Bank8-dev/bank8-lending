@@ -334,6 +334,46 @@ pub fn run_sweep(debt: Decimal, sources: &[(String, Decimal)]) -> SweepOutcome {
     }
 }
 
+/// Whether an approved decision may be drawn, and for how much.
+///
+/// Rules (DESIGN.md "Capture and the draw"):
+/// 1. Only an approved decision with an amount can be drawn: a decline, or
+///    an approval of nothing, has nothing to draw.
+/// 2. The settled amount must sit inside the decision - a purchase cannot
+///    settle for more than was approved.
+/// 3. The draw is for the settled amount, never the approved amount: the
+///    reservation after capture is exactly what settled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DrawVerdict {
+    /// Draw `amount` from the line's account.
+    Draw { amount: Decimal },
+    /// The decision has nothing to draw.
+    NotApproved,
+    /// The settled amount is outside what the decision approved.
+    SettledOutsideDecision,
+}
+
+/// Decide whether a capture of an approved decision may become a draw.
+/// Pure: the posting, the idempotency and the ledger are the handler's.
+pub fn verify_capture(
+    outcome: &str,
+    approved_amount: Decimal,
+    settled_amount: Decimal,
+) -> DrawVerdict {
+    if outcome != "approve" && outcome != "approve_partial" {
+        return DrawVerdict::NotApproved;
+    }
+    if approved_amount <= Decimal::ZERO {
+        return DrawVerdict::NotApproved;
+    }
+    if settled_amount <= Decimal::ZERO || settled_amount > approved_amount {
+        return DrawVerdict::SettledOutsideDecision;
+    }
+    DrawVerdict::Draw {
+        amount: settled_amount,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -926,5 +966,59 @@ mod tests {
         let sum: Decimal = out.contributions.iter().map(|(_, a)| *a).sum();
         assert_eq!(sum, out.amount);
         assert_eq!(out.amount, dec("1000.05"), "the full debt is covered");
+    }
+
+    // ── Capture and the draw ─────────────────────────────────────────────
+
+    #[test]
+    fn an_approved_decision_is_drawn_for_the_settled_amount() {
+        assert_eq!(
+            verify_capture("approve", dec("25"), dec("18")),
+            DrawVerdict::Draw { amount: dec("18") }
+        );
+    }
+
+    #[test]
+    fn a_partial_approval_is_drawn_up_to_what_it_approved() {
+        assert_eq!(
+            verify_capture("approve_partial", dec("10"), dec("10")),
+            DrawVerdict::Draw { amount: dec("10") }
+        );
+    }
+
+    #[test]
+    fn a_decline_has_nothing_to_draw() {
+        assert_eq!(
+            verify_capture("decline", dec("0"), dec("5")),
+            DrawVerdict::NotApproved
+        );
+    }
+
+    #[test]
+    fn an_approval_of_nothing_has_nothing_to_draw() {
+        assert_eq!(
+            verify_capture("approve", dec("0"), dec("5")),
+            DrawVerdict::NotApproved
+        );
+    }
+
+    #[test]
+    fn a_purchase_cannot_settle_for_more_than_was_approved() {
+        assert_eq!(
+            verify_capture("approve", dec("25"), dec("26")),
+            DrawVerdict::SettledOutsideDecision
+        );
+    }
+
+    #[test]
+    fn a_capture_of_nothing_is_not_a_draw() {
+        assert_eq!(
+            verify_capture("approve", dec("25"), dec("0")),
+            DrawVerdict::SettledOutsideDecision
+        );
+        assert_eq!(
+            verify_capture("approve", dec("25"), dec("-1")),
+            DrawVerdict::SettledOutsideDecision
+        );
     }
 }

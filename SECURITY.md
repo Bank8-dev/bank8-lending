@@ -543,6 +543,18 @@ network assumption, and no shared bearer token floating between services.
     maintenance.
 14. Policy sets are **data** (versioned, shadowable, hot-reloaded) - never
     hidden in compiled code.
+15. **A decision is drawn at most once.** The draw is claimed on the
+    decision before any money moves, by a guarded update that admits
+    one draw per decision, and the posting is recorded afterwards. A
+    retried capture answers with the recorded draw; the ledger's own
+    idempotency backs the same guarantee on its side. Only an approved
+    decision can be drawn, and never for more than it approved.
+16. **The source of a draw is never a request field.** It is the ledger
+    account bound to the line when the line opened; the caller names
+    only the destination. The line's held amount is the ledger's live
+    figure on that account, read on every daily certificate - never a
+    number carried forward from the day before - and an unreachable
+    ledger refuses the recompute rather than reusing a stale one.
 
 ---
 

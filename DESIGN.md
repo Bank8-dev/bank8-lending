@@ -212,7 +212,7 @@ lending contract):
 
 | Table | Purpose | RLS tier |
 |---|---|---|
-| `credit_lines` | One collateral-backed line per customer (`UNIQUE (env_id, customer_id)`), binding the card instrument and denomination | holder + env |
+| `credit_lines` | One collateral-backed line per customer (`UNIQUE (env_id, customer_id)`), binding the card instrument, the denomination and the ledger account that funds it: holds on that account are the line's held amount, and a draw posts from it | holder + env |
 | `credit_collateral_links` | WHERE a line reads collateral: a position-scope or property reference (`UNIQUE (line_id, source_kind, source_ref)`); distinct from the per-loan `collateral` registry | holder + env |
 | `credit_collateral_valuations` | Immutable feed readings; `confidence_low` carries the low end of a confidence interval when a feed provides one - underwriting never rides the point estimate | holder + env |
 | `credit_ltv_policies` | The authored LTV ladder as versioned data (`draft`/`active`/`deprecated`); the VALUES are the operator's product decision, never bank8 defaults | env |
@@ -221,6 +221,52 @@ lending contract):
 | `credit_line_adjustments` | Band transitions (`warning`/`restriction`/`margin_call`/`freeze`/`lifted`) as history, never mutable current-state | env |
 | `credit_sweep_settings` | Which sources may repay a line (copied from the code catalog on open, disabled by default); the waterfall ORDER is engine policy, not customer choice | holder + env |
 | `credit_sweep_runs` | One sweep execution per (line, day), idempotent | env |
+
+**Capture and the draw.** An approved decision reserves; it does not
+move money. When the acquirer settles the purchase, the authorization
+switch captures it (`bank8-payments`, which settles the ledger hold) and
+lending turns the approved decision into a draw:
+`POST /v1/authorisations/{id}/capture`.
+
+```mermaid
+sequenceDiagram
+    participant S as Authorization switch (payments)
+    participant L as Bank8:Lending
+    participant D as Bank8:Ledger
+    S->>L: POST /v1/authorisations/{id}/capture (settled amount, reference)
+    L->>L: the decision is approved, the draw is not yet made
+    L->>D: POST /v1/postings (line account -> customer account)
+    D-->>L: posting id
+    L->>L: record the draw, adjust drawn
+    L-->>S: the draw, with its posting
+```
+
+Rules the capture enforces (each is a test):
+
+1. **Only an approved decision can be drawn.** A declined decision, or
+   one whose amount is zero, has nothing to draw.
+2. **The draw is idempotent per decision.** A decision is drawn at most
+   once; a re-sent capture returns the recorded draw. The ledger's own
+   idempotency key is `(line, decision)`, so a retry finds the posting
+   rather than posting twice.
+3. **The settled amount is inside the decision.** A capture for more than
+   the decision approved is refused.
+4. **The draw posts from the line's account.** The money moves from the
+   ledger account bound to the line to the customer's destination
+   account, through the ledger's public API. Lending holds no
+   cross-schema grant and moves no money any other way.
+5. **Every draw names its decision and its certificate.** The draw is
+   the decision made concrete, and a dispute reads the limit that was
+   enforced.
+
+**Held and drawn are live, never carried forward.** The daily certificate
+used to copy yesterday's `drawn` and `held` into today's, so a hold that
+expired or a draw that settled could not change the available figure
+until someone corrected it. The recompute now reads both from the
+ledger: `held` is the sum of the active holds on the line's funding
+account, and `drawn` is the line's posted draws. A stale reading is not
+carried: when the ledger cannot be asked, the recompute refuses rather
+than guessing.
 
 **Money precision:** all amounts are `NUMERIC(28,10)`. Rounding is
 applied per period at generation time and the residual is absorbed by
@@ -248,9 +294,9 @@ amortizes once and the availability stays consumed.
 | Internal | `POST /v1/internal/steps/execute` (Flow proxy-back), `POST /v1/internal/schedules/run` (Cron proxy-back: accrual, due, delinquency) | Shield + M2M | `loan:accrued`, `loan:delinquent` |
 | Borrowing base: lines | `GET/POST /v1/credit-lines`, `GET /v1/credit-lines/{id}` | `bank8:lending:credit:lines:read` / `:write` | `credit:line:opened` |
 | Borrowing base: certificate | `GET /v1/credit-lines/{id}/certificate`, `POST …/{id}/recompute` | `bank8:lending:credit:certificates:read` / `:write` | `credit:certificate:issued` |
-| Borrowing base: decisions | `POST /v1/authorisations` | `bank8:lending:credit:decisions:write` | `credit:authorisation:{approved,declined}` |
+| Borrowing base: decisions | `POST /v1/authorisations`, `POST /v1/authorisations/{id}/capture` | `bank8:lending:credit:decisions:write` | `credit:authorisation:{approved,declined}`, `credit:draw:posted` |
 | Borrowing base: sweeps | `GET /v1/credit-lines/{id}/sweeps`, `PUT …/{id}/sweeps/{source}` | `bank8:lending:credit:sweeps:read` / `:write` | `credit:sweep:{completed,skipped}` |
-| Borrowing base: draws | `GET /v1/draws` | `bank8:lending:credit:draws:read` | - |
+| Borrowing base: draws | `GET /v1/draws` | `bank8:lending:credit:draws:read` | `credit:draw:posted` |
 | Borrowing base: feeds | `POST /v1/credit-lines/{id}/readings`, `PUT /v1/ltv-policies/{name}` | `bank8:lending:credit:collateral:write` / `bank8:lending:credit:policies:write` | `credit:reading:landed` |
 | Admin/SDUI | `GET /v1/admin/ui/{page}`, `GET /v1/admin/overview` | `bank8:lending:admin` | - |
 
@@ -362,6 +408,14 @@ Schedule generation is pure computation and can run concurrently.
    change implicitly; migration is explicit and audited.
 9. **No cross-service table access.** Lending never reads or writes
    `ledger.*`, `accounting.*`, `risk.*`, or `compliance.*` tables.
+10. **A decision is drawn at most once.** The draw is idempotent per
+    decision and the ledger's own idempotency backs the posting, so a
+    retried capture converges on the recorded draw.
+11. **Held and drawn are the ledger's, not yesterday's.** The
+    certificate's `held` and `drawn` come from the live ledger on every
+    recompute; an unreachable ledger refuses the recompute.
+12. **A line has one funding account.** It is bound when the line opens
+    and every hold, draw and release on the line names that account.
 
 ## 9. Testing Strategy
 
@@ -381,6 +435,12 @@ Schedule generation is pure computation and can run concurrently.
 - **Allocation tests** - partial payments, overpayment, penalty-first
   and principal-first orders.
 - **OpenAPI drift** (`tests/openapi_drift.rs`).
+- **Capture and draw rules** - pure functions over the decision and the
+  settled amount, so the rules are proven with no ledger behind them:
+  only an approved decision with an amount can be drawn, the settled
+  amount must sit inside the decision, a decision is drawn at most
+  once, and the availability arithmetic reads `held` and `drawn` from
+  the figures it is handed rather than carrying the previous day's.
 - **E2E** - UI-only through the BFF: apply → approve → disburse → repay
   → view schedule, driven from eTeller and eBank.
 

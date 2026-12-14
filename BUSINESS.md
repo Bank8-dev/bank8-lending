@@ -40,7 +40,8 @@
 | 11 | Borrowing base: certificates | The collateral-driven daily limit for a credit line - one certificate per (line, day), immutable after issue, with a plain-language breakdown of every tranche ending at the available figure |
 | 12 | Borrowing base: JIT authorization | Sub-second approve / partial / decline at the point of spend, each decision carrying the certificate it enforced - a decision that cannot be traced to its limit cannot be defended |
 | 13 | Borrowing base: sweeps | Configurable repayment sweeps from declared sources (salary, card spending), participation off by default, idempotent per (line, day) |
-| 14 | Domain events | `bank8:lending:*` family (application, loan, repayment, accrual, delinquency, restructure, write-off, credit line, certificate, authorization, sweep) |
+| 14 | Borrowing base: capture and draw | An approved authorization reserves; the settled purchase is drawn. When the purchase settles, the approved decision becomes a draw for the settled amount, posted from the line's funding account to the customer's account; a decision is drawn at most once |
+| 15 | Domain events | `bank8:lending:*` family (application, loan, repayment, accrual, delinquency, restructure, write-off, credit line, certificate, authorization, sweep) |
 | 15 | Health & ops | Health endpoint, metrics, audit journal |
 
 **What the service does NOT own (business boundary):**
@@ -130,6 +131,13 @@ its own without a code change.
    not a row removal.
 8. A loan's product version is fixed at opening until explicitly
    migrated.
+9. An approved authorization is drawn at most once. The draw posts from
+   the line's funding account, and a re-sent capture returns the recorded
+   draw.
+10. A line's held and drawn figures are the ledger's live figures on every
+    daily certificate. A hold that expires or a draw that settles changes
+    the available figure on the next certificate, with no one correcting
+    a carried-forward number.
 
 ## 6. Target-User Roles & Use Cases
 
@@ -181,6 +189,11 @@ its own without a code change.
 6. A restructure supersedes future periods without deleting history.
 7. A write-off posts to the write-off accounts and terminally closes the
    loan.
+8. A settled purchase turns its approved authorization into one draw for
+   the settled amount; the same capture sent twice returns the first draw
+   and posts nothing further.
+9. The day after a hold expires, the certificate's available figure rises
+   by the released amount without anyone editing a figure.
 
 ## 10. Open Business Questions
 

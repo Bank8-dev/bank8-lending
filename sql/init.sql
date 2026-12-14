@@ -430,6 +430,12 @@ CREATE TABLE IF NOT EXISTS lending.credit_lines (
     env_id          UUID NOT NULL,
     customer_id     UUID NOT NULL,
     card_id         TEXT,
+    -- The ledger account that funds the line. Holds on it are the line's
+    -- held amount and a draw posts from it. A line with no account could
+    -- neither reserve nor settle, so the binding is part of opening one.
+    -- The account is the ledger's id, held by value: cross-service identity
+    -- is by value, never a foreign key.
+    account_id      UUID NOT NULL,
     status          TEXT NOT NULL DEFAULT 'active'
                     CHECK (status IN ('active', 'frozen', 'closed')),
     denomination    TEXT NOT NULL,
@@ -528,6 +534,12 @@ CREATE TABLE IF NOT EXISTS lending.credit_decisions (
     decline_reason      TEXT,
     -- The ledger hold id once the reservation lands.
     hold_id             TEXT,
+    -- The draw: an approved decision becomes one when the purchase
+    -- settles. A decision is drawn at most once, which a guarded UPDATE on
+    -- `drawn_at IS NULL` enforces, and the posting id is the ledger's answer.
+    drawn_amount        NUMERIC(28,10) CHECK (drawn_amount > 0),
+    draw_posting_id     UUID,
+    drawn_at            TIMESTAMPTZ,
     latency_ms          INT NOT NULL DEFAULT 0,
     decided_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (line_id, external_ref)

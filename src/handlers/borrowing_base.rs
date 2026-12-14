@@ -44,6 +44,8 @@ pub struct CreditLineResponse {
     pub id: Uuid,
     pub customer_id: Uuid,
     pub card_id: Option<String>,
+    /// The ledger account that funds the line.
+    pub account_id: Uuid,
     pub status: String,
     pub denomination: String,
 }
@@ -103,6 +105,9 @@ pub struct DrawResponse {
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct OpenLineRequest {
     pub customer_id: Uuid,
+    /// The ledger account that funds the line. Holds on it reserve against
+    /// the line and a draw posts from it, so a line cannot open without one.
+    pub account_id: Uuid,
     pub denomination: String,
     #[serde(default)]
     pub card_id: Option<String>,
@@ -174,13 +179,14 @@ pub struct LtvEntryBody {
 
 // ── Lines ─────────────────────────────────────────────────────────────────
 
-const LINE_COLUMNS: &str = "id, customer_id, card_id, status, denomination";
+const LINE_COLUMNS: &str = "id, customer_id, card_id, account_id, status, denomination";
 
 fn row_to_line(r: &sqlx::postgres::PgRow) -> CreditLineResponse {
     CreditLineResponse {
         id: r.get("id"),
         customer_id: r.get("customer_id"),
         card_id: r.get("card_id"),
+        account_id: r.get("account_id"),
         status: r.get("status"),
         denomination: r.get("denomination"),
     }
@@ -428,12 +434,13 @@ pub async fn open_line(
         })?
     };
     let row = sqlx::query(&format!(
-        r#"INSERT INTO credit_lines (env_id, customer_id, card_id, denomination)
-           VALUES ($1, $2, $3, $4) RETURNING {LINE_COLUMNS}"#
+        r#"INSERT INTO credit_lines (env_id, customer_id, card_id, account_id, denomination)
+           VALUES ($1, $2, $3, $4, $5) RETURNING {LINE_COLUMNS}"#
     ))
     .bind(a.env_id())
     .bind(customer_id)
     .bind(req.card_id.as_deref().filter(|s| !s.trim().is_empty()))
+    .bind(req.account_id)
     .bind(req.denomination.trim())
     .fetch_one(&mut *tx)
     .await
@@ -488,6 +495,88 @@ pub async fn open_line(
     })?;
     tx.commit().await.map_err(err_db)?;
     Ok(Json(row_to_line(&row)))
+}
+
+// ── The live held amount ─────────────────────────────────────────────────
+
+/// Read the live held amount on a line's funding account from the ledger.
+///
+/// The certificate's `held` is the ledger's figure, not yesterday's: a
+/// hold that expired or was released must free the limit on the next
+/// recompute without anyone correcting a number. The read is bounded and
+/// fails closed - an unreachable ledger refuses the recompute rather than
+/// letting a stale figure stand in for a live one.
+async fn live_held(
+    state: &AppState,
+    env_id: Uuid,
+    account_id: Uuid,
+    denomination: &str,
+) -> Result<Decimal, (StatusCode, String)> {
+    let Some(http) = state.config.ledger_http.as_ref() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "lending ledger transport unavailable - workload certificate not minted".into(),
+        ));
+    };
+    // A denomination is an ISO 4217 code (ASCII letters), so it needs no
+    // encoding in a query string.
+    let url = format!(
+        "{}/v1/accounts/{}/availability?denomination={}",
+        state.config.sentin8_ledger_url.trim_end_matches('/'),
+        account_id,
+        denomination
+    );
+    let request = http.get(&url);
+    // Pin the tenant explicitly: a workload transport carries none.
+    let request = sentin8::middleware::attach_context_to(
+        request,
+        None,
+        Some(&sentin8::middleware::TenantMarker {
+            env_id: Some(env_id.to_string()),
+            ..Default::default()
+        }),
+    );
+    let body = match tokio::time::timeout(std::time::Duration::from_secs(3), request.send()).await {
+        Ok(Ok(resp)) if resp.status().is_success() => resp,
+        Ok(Ok(resp)) => {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                format!("ledger refused the availability read: {}", resp.status()),
+            ))
+        }
+        Ok(Err(e)) => {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                format!("ledger unreachable for the held amount: {e}"),
+            ))
+        }
+        Err(_) => {
+            return Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                "ledger did not answer the held amount in time".into(),
+            ))
+        }
+    };
+    let parsed: serde_json::Value = body.json().await.map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            format!("ledger answer unreadable: {e}"),
+        )
+    })?;
+    parsed
+        .get("held")
+        .and_then(|v| {
+            v.as_str()
+                .map(|s| s.to_string())
+                .or_else(|| Some(v.to_string()))
+        })
+        .and_then(|s| rust_decimal::prelude::FromStr::from_str(&s).ok())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_GATEWAY,
+                "ledger answer carried no held amount".to_string(),
+            )
+        })
 }
 
 // ── Certificates ─────────────────────────────────────────────────────────
@@ -593,16 +682,17 @@ pub async fn recompute_certificate(
     set_tenant_context(&mut tx, env_id).await;
 
     // The line must exist and be open.
-    let line: Option<(String,)> =
-        sqlx::query_as("SELECT denomination FROM credit_lines WHERE id = $1 AND env_id = $2")
-            .bind(id)
-            .bind(env_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(err_db)?;
-    if line.is_none() {
+    let line: Option<(String, Uuid)> = sqlx::query_as(
+        "SELECT denomination, account_id FROM credit_lines WHERE id = $1 AND env_id = $2",
+    )
+    .bind(id)
+    .bind(env_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(err_db)?;
+    let Some((denomination, account_id)) = line else {
         return Err((StatusCode::NOT_FOUND, format!("line {id} not found")));
-    }
+    };
 
     // The active policy. An env with no active policy cannot recompute -
     // an invented ladder is the plausible-but-wrong failure mode.
@@ -659,19 +749,27 @@ pub async fn recompute_certificate(
         })
         .collect();
 
-    // Drawn + held come from the previous certificate (the ledger holds
-    // are authoritative for `held`; the certificate carries today's
-    // snapshot).
-    let prev: Option<(Decimal, Decimal)> = sqlx::query_as(
-        r#"SELECT drawn, held FROM borrowing_base_certificates
-            WHERE line_id = $1 AND env_id = $2 ORDER BY as_of DESC LIMIT 1"#,
+    // Held and drawn are LIVE figures, never yesterday's carried forward
+    // (DESIGN.md "Held and drawn are live"). `held` is what the ledger
+    // reports on the line's funding account right now, so an expired or
+    // released hold frees the limit on the next recompute with no one
+    // editing a number. The read fails closed: an unreachable ledger refuses
+    // the recompute rather than letting a stale figure stand in.
+    //
+    // `drawn` is the line's approved decisions - the record this service
+    // already treats as the draw (see `list_draws`). The capture step turns
+    // a decision into a posted draw; once it lands, this sum reads the draw
+    // records it creates.
+    let held = live_held(&state, env_id, account_id, &denomination).await?;
+    let drawn: Decimal = sqlx::query_scalar(
+        r#"SELECT COALESCE(SUM(approved_amount), 0) FROM credit_decisions
+            WHERE line_id = $1 AND env_id = $2 AND outcome IN ('approve', 'approve_partial')"#,
     )
     .bind(id)
     .bind(env_id)
-    .fetch_optional(&mut *tx)
+    .fetch_one(&mut *tx)
     .await
     .map_err(err_db)?;
-    let (drawn, held) = prev.unwrap_or((Decimal::ZERO, Decimal::ZERO));
 
     let computed: ComputedCertificate =
         borrowing_base::compute_certificate(&policy, &readings, drawn, held)
@@ -981,6 +1079,359 @@ pub async fn decide(
         decline_reason: row.get("decline_reason"),
         certificate_id: row.get("certificate_id"),
         latency_ms: row.get("latency_ms"),
+    }))
+}
+
+// ── Capture and the draw ─────────────────────────────────────────────────
+
+/// A request to record the hold an approved decision reserved. The switch
+/// places the hold after this service answers, so the reference lands on
+/// the decision in a second, narrow step rather than being guessed at the
+/// moment of the decision.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct RecordHoldRequest {
+    /// The ledger hold that reserves the approved amount.
+    pub hold_id: String,
+}
+
+/// `POST /v1/authorisations/{id}/hold` - record the hold an approved
+/// decision reserved.
+///
+/// A declined decision reserved nothing, so it cannot carry a hold. A
+/// decision that already carries one keeps the hold it has: the first
+/// confirmed hold is the reservation, and a later one would be a second
+/// reservation nobody asked for.
+#[utoipa::path(
+    post,
+    path = "/v1/authorisations/{id}/hold",
+    params(("id" = Uuid, Path, description = "Decision id")),
+    request_body = RecordHoldRequest,
+    responses(
+        (status = 200, description = "The decision with its hold", body = AuthorisationResponse),
+        (status = 403, description = "Missing bank8:lending:credit:decisions:write"),
+        (status = 404, description = "Decision not found"),
+        (status = 409, description = "The decision is declined or already carries a hold"),
+    ),
+    security(("bank8:lending:credit:decisions:write" = [])),
+    tag = "decisions",
+)]
+pub async fn record_decision_hold(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(teq): Query<TargetEnvQuery>,
+    Json(req): Json<RecordHoldRequest>,
+) -> Result<Json<AuthorisationResponse>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:lending:credit:decisions:write"),
+    )
+    .await?;
+    let env_id = resolve_target_env(&a, &teq).await?;
+    let hold_id = req.hold_id.trim();
+    if hold_id.is_empty() {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "hold_id is required".into(),
+        ));
+    }
+
+    let mut tx = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut tx, env_id).await;
+
+    let row = sqlx::query(
+        r#"UPDATE credit_decisions
+              SET hold_id = $3
+            WHERE id = $1 AND env_id = $2 AND outcome <> 'decline' AND hold_id IS NULL
+            RETURNING id, line_id, external_ref, outcome, approved_amount, tranche,
+                      decline_reason, certificate_id, latency_ms"#,
+    )
+    .bind(id)
+    .bind(env_id)
+    .bind(hold_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(err_db)?;
+    let Some(row) = row else {
+        // Distinguish "no such decision" from "it cannot carry a hold".
+        let outcome: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT outcome, hold_id FROM credit_decisions WHERE id = $1 AND env_id = $2",
+        )
+        .bind(id)
+        .bind(env_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(err_db)?;
+        tx.commit().await.map_err(err_db)?;
+        return match outcome {
+            None => Err((StatusCode::NOT_FOUND, format!("decision {id} not found"))),
+            Some((outcome, Some(_))) => Err((
+                StatusCode::CONFLICT,
+                format!("the decision already carries a hold ({outcome})"),
+            )),
+            Some((outcome, None)) => Err((
+                StatusCode::CONFLICT,
+                format!("the decision is '{outcome}' and reserved nothing"),
+            )),
+        };
+    };
+    tx.commit().await.map_err(err_db)?;
+
+    Ok(Json(AuthorisationResponse {
+        id: row.get("id"),
+        line_id: row.get("line_id"),
+        external_ref: row.get("external_ref"),
+        outcome: row.get("outcome"),
+        approved_amount: row.get("approved_amount"),
+        tranche: row.get("tranche"),
+        decline_reason: row.get("decline_reason"),
+        certificate_id: row.get("certificate_id"),
+        latency_ms: row.get("latency_ms"),
+    }))
+}
+
+// ── Capture and the draw ─────────────────────────────────────────────────
+
+/// A presentment of an approved decision: the purchase settled, for this
+/// amount, into the customer's account.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CaptureDecisionRequest {
+    /// The amount that actually settled, which must sit inside the decision.
+    pub settled_amount: Decimal,
+    /// The customer's account the draw lands in.
+    pub destination_account_id: Uuid,
+    /// The acquirer's reference for this presentment, and the ledger's
+    /// idempotency key: a re-send finds the posting rather than posting twice.
+    #[serde(default)]
+    pub capture_ref: Option<String>,
+}
+
+/// The draw a capture produced.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CaptureDecisionResponse {
+    pub decision_id: Uuid,
+    pub line_id: Uuid,
+    pub certificate_id: Uuid,
+    pub drawn_amount: Decimal,
+    pub draw_posting_id: Uuid,
+}
+
+/// `POST /v1/authorisations/{id}/capture` - turn an approved decision into
+/// a draw.
+///
+/// The draw is claimed on the decision BEFORE the money moves, with a
+/// guarded update that admits one draw per decision, and the posting is
+/// recorded afterwards. A capture retried after a crash therefore finds
+/// the claim and answers with the recorded draw instead of posting twice;
+/// the ledger's own idempotency backs the same guarantee on its side.
+#[utoipa::path(
+    post,
+    path = "/v1/authorisations/{id}/capture",
+    params(("id" = Uuid, Path, description = "Decision id")),
+    request_body = CaptureDecisionRequest,
+    responses(
+        (status = 200, description = "The draw", body = CaptureDecisionResponse),
+        (status = 403, description = "Missing bank8:lending:credit:decisions:write"),
+        (status = 404, description = "Decision not found"),
+        (status = 409, description = "The decision cannot be drawn, or the amount is outside it"),
+        (status = 503, description = "The ledger transport is unavailable; nothing was drawn"),
+    ),
+    security(("bank8:lending:credit:decisions:write" = [])),
+    tag = "decisions",
+)]
+pub async fn capture_decision(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(teq): Query<TargetEnvQuery>,
+    Json(req): Json<CaptureDecisionRequest>,
+) -> Result<Json<CaptureDecisionResponse>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:lending:credit:decisions:write"),
+    )
+    .await?;
+    let env_id = resolve_target_env(&a, &teq).await?;
+
+    // Read the decision and its line. The database is released before the
+    // ledger is called.
+    let found = {
+        let mut tx = state.pool.begin().await.map_err(err_db)?;
+        set_tenant_context(&mut tx, env_id).await;
+        let row = sqlx::query(
+            r#"SELECT d.id, d.line_id, d.certificate_id, d.outcome, d.approved_amount,
+                      d.drawn_amount, d.draw_posting_id, l.account_id, l.denomination
+                 FROM credit_decisions d
+                 JOIN credit_lines l ON l.id = d.line_id AND l.env_id = d.env_id
+                WHERE d.id = $1 AND d.env_id = $2"#,
+        )
+        .bind(id)
+        .bind(env_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(err_db)?;
+        tx.commit().await.map_err(err_db)?;
+        row
+    };
+    let Some(row) = found else {
+        return Err((StatusCode::NOT_FOUND, format!("decision {id} not found")));
+    };
+
+    // A decision already drawn answers with its draw: the capture is
+    // idempotent per decision.
+    if let (Some(drawn), Some(posting)) = (
+        row.get::<Option<Decimal>, _>("drawn_amount"),
+        row.get::<Option<Uuid>, _>("draw_posting_id"),
+    ) {
+        return Ok(Json(CaptureDecisionResponse {
+            decision_id: id,
+            line_id: row.get("line_id"),
+            certificate_id: row.get("certificate_id"),
+            drawn_amount: drawn,
+            draw_posting_id: posting,
+        }));
+    }
+
+    // The rules: only an approved decision, for an amount inside it.
+    let verdict = crate::borrowing_base::verify_capture(
+        row.get::<String, _>("outcome").as_str(),
+        row.get("approved_amount"),
+        req.settled_amount,
+    );
+    let amount = match verdict {
+        crate::borrowing_base::DrawVerdict::Draw { amount } => amount,
+        crate::borrowing_base::DrawVerdict::NotApproved => {
+            return Err((
+                StatusCode::CONFLICT,
+                "the decision has nothing to draw".into(),
+            ))
+        }
+        crate::borrowing_base::DrawVerdict::SettledOutsideDecision => {
+            return Err((
+                StatusCode::CONFLICT,
+                "the settled amount is outside what the decision approved".into(),
+            ))
+        }
+    };
+
+    // The source of funds is never taken from the request: it is the
+    // line's own funding account, bound when the line opened. Only the
+    // destination (the customer's account) is the caller's to name.
+    let account_id: Uuid = row.get("account_id");
+    let denomination: String = row.get("denomination");
+
+    // Claim the draw BEFORE the money moves. The guard admits one draw per
+    // decision; a concurrent capture loses the race and reads the winner.
+    let claimed = {
+        let mut tx = state.pool.begin().await.map_err(err_db)?;
+        set_tenant_context(&mut tx, env_id).await;
+        let claimed = sqlx::query(
+            r#"UPDATE credit_decisions
+                  SET drawn_amount = $3, drawn_at = now()
+                WHERE id = $1 AND env_id = $2 AND drawn_at IS NULL
+                RETURNING id"#,
+        )
+        .bind(id)
+        .bind(env_id)
+        .bind(amount)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(err_db)?;
+        tx.commit().await.map_err(err_db)?;
+        claimed
+    };
+    if claimed.is_none() {
+        return Err((
+            StatusCode::CONFLICT,
+            "the decision is already being drawn".into(),
+        ));
+    }
+
+    // Post the draw: the line's funding account to the customer's account.
+    let idempotency_key = format!(
+        "credit-draw:{id}:{}",
+        req.capture_ref.as_deref().unwrap_or("capture")
+    );
+    let posting_id = match crate::handlers::post_to_ledger(
+        &state,
+        &format!("lending-credit-draw-{id}"),
+        &idempotency_key,
+        "WITHDRAWAL",
+        account_id,
+        req.destination_account_id,
+        amount,
+        &denomination,
+        "credit line draw",
+    )
+    .await
+    {
+        Ok(posting_id) => posting_id,
+        Err((status, reason)) => {
+            // The money did not move. Release the claim so the capture can
+            // be retried, and surface the ledger's own reason.
+            let mut tx = state.pool.begin().await.map_err(err_db)?;
+            set_tenant_context(&mut tx, env_id).await;
+            sqlx::query(
+                "UPDATE credit_decisions SET drawn_amount = NULL, drawn_at = NULL \
+                 WHERE id = $1 AND env_id = $2 AND draw_posting_id IS NULL",
+            )
+            .bind(id)
+            .bind(env_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(err_db)?;
+            tx.commit().await.map_err(err_db)?;
+            return Err((status, reason));
+        }
+    };
+
+    // Record the posting: the draw is now a settled fact with its evidence.
+    {
+        let mut tx = state.pool.begin().await.map_err(err_db)?;
+        set_tenant_context(&mut tx, env_id).await;
+        sqlx::query(
+            "UPDATE credit_decisions SET draw_posting_id = $3 WHERE id = $1 AND env_id = $2",
+        )
+        .bind(id)
+        .bind(env_id)
+        .bind(posting_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(err_db)?;
+        sentin8::bus::outbox::insert_outbox_row(
+            &mut *tx,
+            env_id,
+            "credit",
+            "bank8:lending:credit:draw:posted",
+            &serde_json::json!({
+                "decision_id": id,
+                "line_id": row.get::<Uuid, _>("line_id"),
+                "amount": amount.to_string(),
+                "posting_id": posting_id,
+            }),
+        )
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("outbox insert failed: {e}"),
+            )
+        })?;
+        tx.commit().await.map_err(err_db)?;
+    }
+
+    Ok(Json(CaptureDecisionResponse {
+        decision_id: id,
+        line_id: row.get("line_id"),
+        certificate_id: row.get("certificate_id"),
+        drawn_amount: amount,
+        draw_posting_id: posting_id,
     }))
 }
 

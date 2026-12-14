@@ -40,6 +40,10 @@ const M2M_GRANTS: &[M2mGrant] = &[
             "bank8:ledger:postings:write",
             "bank8:ledger:accounts:read",
             "bank8:ledger:balances:read",
+            // The daily certificate reads the line's held amount from the
+            // ledger's live holds (DESIGN.md "Held and drawn are live"). A
+            // carried-forward figure is refused in favour of this read.
+            "bank8:ledger:holds:read",
         ],
     },
     // The Sys tenant-snapshot read (the cross-env operator lane's

@@ -1997,7 +1997,11 @@ pub(crate) struct LedgerLeg {
 
 /// Post ONE instruction - the common case, and a batch of one.
 #[allow(clippy::too_many_arguments)]
-async fn post_to_ledger(
+/// Post one instruction to the ledger's public API. `pub(crate)` so the
+/// borrowing-base capture step draws through the SAME money path as every
+/// other lending movement: one transport, one fail-closed check, one
+/// place the ledger's refusal is passed through.
+pub(crate) async fn post_to_ledger(
     state: &AppState,
     batch_id: &str,
     idempotency_key: &str,

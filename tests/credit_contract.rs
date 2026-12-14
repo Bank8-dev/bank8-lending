@@ -111,11 +111,27 @@ fn a_malformed_amount_is_refused_rather_than_defaulted() {
 fn opening_a_line_without_a_card_decodes() {
     let json = serde_json::json!({
         "customer_id": Uuid::nil(),
+        "account_id": Uuid::nil(),
         "denomination": "CAD"
     });
     let req: OpenLineRequest = serde_json::from_value(json).expect("decode");
     assert!(req.card_id.is_none(), "a line may open before its card");
     assert_eq!(req.denomination, "CAD");
+}
+
+/// A line is bound to the ledger account that funds it when it opens: holds
+/// reserve against that account and a draw posts from it, so a request that
+/// names no account is not a line.
+#[test]
+fn opening_a_line_without_a_funding_account_is_refused() {
+    let json = serde_json::json!({
+        "customer_id": Uuid::nil(),
+        "denomination": "CAD"
+    });
+    assert!(
+        serde_json::from_value::<OpenLineRequest>(json).is_err(),
+        "a line cannot open without the account that funds it"
+    );
 }
 
 #[test]
