@@ -179,8 +179,7 @@ pub async fn seed_env(pool: &PgPool, env_id: Uuid) -> anyhow::Result<()> {
         r#"INSERT INTO credit_ltv_policies (env_id, name, status, parameters)
            VALUES ($1, 'draft-ladder', 'draft', $2::jsonb)
            ON CONFLICT (env_id, name) DO UPDATE
-             SET parameters = EXCLUDED.parameters,
-                 updated_at = now()
+             SET parameters = EXCLUDED.parameters
              WHERE credit_ltv_policies.status = 'draft'"#,
     )
     .bind(env_id)
