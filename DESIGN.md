@@ -225,7 +225,8 @@ lending contract):
 **Capture and the draw.** An approved decision reserves; it does not
 move money. When the acquirer settles the purchase, the authorization
 switch captures it (`bank8-payments`, which settles the ledger hold) and
-lending turns the approved decision into a draw:
+lending turns the approved decision into a draw, through
+`POST /v1/authorisations/{id}/capture`.
 
 **The sweep chooses by yield.** Money moves by one rule in two
 directions: idle money sits where it earns the most, and a repayment is
@@ -258,21 +259,31 @@ What the sweep does, in order:
 
 1. Claim the day's run for the line, before any money moves; a second fire
    the same day reads that run and does nothing.
-2. Ask the ledger for the effective rate and its observed time of every
-   place this customer has enabled.
-3. Discard the stale and the locked; order what remains by rate, lowest
+2. Read the line's nominated account, and ask the ledger for its effective
+   rate and when that rate was confirmed.
+3. Discard the reading if the rate is stale, or the money is locked. With one
+   nominated account this leaves either one place to take from or none.
+4. Take from that place until the day's outstanding draws are covered, the
+   balance is exhausted, or the customer's cap is reached, whichever comes
    first.
-4. Take from the cheapest place until the day's outstanding draws are
-   covered or every place is exhausted, never past a place's cap.
-5. Post each amount taken as a `WITHDRAWAL` from that place into the
-   line's funding account, record it as a repayment, and allocate it to
+5. Post the amount taken as a `WITHDRAWAL` from the nominated account into
+   the line's funding account, record it as a repayment, and allocate it to
    the draws it settles.
 
-A place with no fresh rate makes the run smaller, never wrong: the
-repayment comes from the places that are known. If no place is known,
-the run completes at zero and says so, because nothing was taken is a
-result and not a failure.
-`POST /v1/authorisations/{id}/capture`.
+**A line has one nominated account.** A sweep source is money that ARRIVES -
+a dividend, a payroll deposit - and it arrives in an account. The line names
+that account once, and every enabled source draws from it: the customer
+nominates where their incoming money lands rather than an account per source.
+A source contributes only what has actually arrived there, so a source the
+customer enabled but which has received nothing contributes nothing. The
+line's funding account is never the nominated account: money is drawn from
+the funding account and repaid into it, and taking repayment from the same
+account it funds would move nothing.
+
+A reading with no fresh rate, or a line with no nominated account, makes the
+run smaller, never wrong: nothing is taken. If nothing is taken the run
+completes at zero and says so, because nothing taken is a result and not a
+failure.
 
 ```mermaid
 sequenceDiagram

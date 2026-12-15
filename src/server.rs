@@ -98,6 +98,13 @@ pub async fn build_state(core: sentin8::shell::ServiceCore) -> anyhow::Result<Ap
 pub fn routes(router: axum::Router<AppState>, state: AppState) -> axum::Router<AppState> {
     router
         .route("/v1/health", get(handlers::health))
+        // The platform Cron's proxy-back fire. Lending declares no schedule
+        // yet, so nothing fires this automatically; the route is the contract
+        // a schedule will call, and it is reachable the moment one is declared.
+        .route(
+            "/v1/internal/schedules/run",
+            post(handlers::borrowing_base::internal_schedule_run),
+        )
         // ── Products & templates ───────────────────────────────────────
         .route(
             "/v1/loan-products",

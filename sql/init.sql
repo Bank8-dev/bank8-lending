@@ -436,6 +436,14 @@ CREATE TABLE IF NOT EXISTS lending.credit_lines (
     -- The account is the ledger's id, held by value: cross-service identity
     -- is by value, never a foreign key.
     account_id      UUID NOT NULL,
+    -- WHERE the sweep takes a repayment from. Money that arrives - a dividend,
+    -- a payroll deposit - lands in an account, and the line names that
+    -- account once rather than an account per source. NULL until the customer
+    -- nominates one: a line with no nominated account repays nothing, because
+    -- there is nowhere to take from. Never the funding account above - a draw
+    -- leaves that account and a repayment enters it, so taking from it would
+    -- move nothing.
+    repayment_account_id UUID,
     status          TEXT NOT NULL DEFAULT 'active'
                     CHECK (status IN ('active', 'frozen', 'closed')),
     denomination    TEXT NOT NULL,

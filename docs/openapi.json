@@ -1455,6 +1455,49 @@
         }
       }
     },
+    "/v1/internal/schedules/run": {
+      "post": {
+        "tags": [
+          "lending-internal"
+        ],
+        "summary": "`POST /v1/internal/schedules/run` - the platform Cron's proxy-back fire.",
+        "description": "Cron posts here with the schedule type in the body; the handler runs the\nsweep that answers that type and refuses a type it does not know, never\nrunning one sweep as another. The reply carries every line's result, so\na run that took nothing is distinguishable from a run that failed.",
+        "operationId": "internal_schedule_run",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScheduleRunRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The sweep's result, per line",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScheduleRunReply"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The schedule type is not one this service runs"
+          },
+          "401": {
+            "description": "Not authenticated"
+          }
+        },
+        "security": [
+          {
+            "bank8:lending:schedules:write": []
+          }
+        ]
+      }
+    },
     "/v1/loan-products": {
       "get": {
         "tags": [
@@ -2858,7 +2901,7 @@
       },
       "CaptureDecisionRequest": {
         "type": "object",
-        "description": "A presentment of an approved decision: the purchase settled, for this\namount, into the customer's account.",
+        "description": "A presentment of an approved decision: the purchase settled, for this\namount, into the acquirer's settlement account.",
         "required": [
           "settled_amount",
           "destination_account_id"
@@ -2874,7 +2917,7 @@
           "destination_account_id": {
             "type": "string",
             "format": "uuid",
-            "description": "The customer's account the draw lands in."
+            "description": "The acquirer's settlement account the draw lands in. A card draw funds\nthe customer's purchase, so the money is owed to the party that\npresented it, not to the customer."
           },
           "settled_amount": {
             "type": "string",
@@ -4620,6 +4663,40 @@
           },
           "principal_total": {
             "type": "string"
+          }
+        }
+      },
+      "ScheduleRunReply": {
+        "type": "object",
+        "description": "The internal run's reply, in the shape the platform's other consumers use.",
+        "required": [
+          "schedule_type",
+          "result"
+        ],
+        "properties": {
+          "result": {},
+          "schedule_type": {
+            "type": "string"
+          }
+        }
+      },
+      "ScheduleRunRequest": {
+        "type": "object",
+        "description": "`POST /v1/internal/schedules/run` - the platform Cron's proxy-back fire.\n\nCron posts `{schedule_type, env_id, ...}` here; the handler dispatches on\nthe type to its own sweep and refuses a type it does not know, never\nrunning one sweep as another. This is the contract the ticker actually\nsends (DESIGN.md \"The sweep chooses by yield\").",
+        "properties": {
+          "env_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The environment to sweep. Omitted means the caller's own."
+          },
+          "schedule_type": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },

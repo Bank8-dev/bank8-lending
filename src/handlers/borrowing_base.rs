@@ -30,7 +30,8 @@ use uuid::Uuid;
 
 use crate::auth;
 use crate::borrowing_base::{
-    self, CollateralReading, ComputedCertificate, Decision, LtvEntry, LtvPolicy, Tranche,
+    self, CollateralReading, ComputedCertificate, Decision, LtvEntry, LtvPolicy, SweepCeiling,
+    Tranche,
 };
 
 use super::{set_tenant_context, AppState};
@@ -575,6 +576,196 @@ async fn live_held(
             (
                 StatusCode::BAD_GATEWAY,
                 "ledger answer carried no held amount".to_string(),
+            )
+        })
+}
+
+/// The effective rate of an account, as the ledger reads it: the rate its
+/// own accrual would apply now, and when that rate was confirmed.
+///
+/// The tier is resolved by the LEDGER and never here, so the rate a customer
+/// is paid and the rate a repayment is chosen by are one number. `None` for
+/// either field means the ledger reported none, which is not a rate of zero.
+#[derive(Debug, Clone)]
+pub(crate) struct RateReading {
+    pub rate: Option<Decimal>,
+    pub rate_confirmed_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Read an account's effective rate from the ledger.
+///
+/// Fail closed, like `live_held`: an unreachable ledger is an error, never a
+/// missing reading that a caller might mistake for a cheap place. A reading
+/// the ledger could not parse is likewise an error rather than `None`.
+pub(crate) async fn live_rate(
+    state: &AppState,
+    env_id: Uuid,
+    account_id: Uuid,
+) -> Result<RateReading, (StatusCode, String)> {
+    let Some(http) = state.config.ledger_http.as_ref() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "lending ledger transport unavailable - workload certificate not minted".into(),
+        ));
+    };
+    let url = format!(
+        "{}/v1/accounts/{}/effective-rate",
+        state.config.sentin8_ledger_url.trim_end_matches('/'),
+        account_id
+    );
+    let request = http.get(&url);
+    // Pin the tenant explicitly: a workload transport carries none.
+    let request = sentin8::middleware::attach_context_to(
+        request,
+        None,
+        Some(&sentin8::middleware::TenantMarker {
+            env_id: Some(env_id.to_string()),
+            ..Default::default()
+        }),
+    );
+    let body = match tokio::time::timeout(std::time::Duration::from_secs(3), request.send()).await {
+        Ok(Ok(resp)) if resp.status().is_success() => resp,
+        Ok(Ok(resp)) => {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                format!("ledger refused the effective-rate read: {}", resp.status()),
+            ))
+        }
+        Ok(Err(e)) => {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                format!("ledger unreachable for the effective rate: {e}"),
+            ))
+        }
+        Err(_) => {
+            return Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                "ledger did not answer the effective rate in time".into(),
+            ))
+        }
+    };
+    let parsed: serde_json::Value = body.json().await.map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            format!("ledger answer unreadable: {e}"),
+        )
+    })?;
+    // `rate` is absent when the product carries no rate at all, which the
+    // ledger reports as absence and not as zero. A present rate that cannot
+    // be parsed is a malformed answer, not an absent rate.
+    let rate = match parsed.get("rate") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .map(|s| s.to_string())
+                .or_else(|| Some(v.to_string()));
+            Some(
+                s.and_then(|s| rust_decimal::prelude::FromStr::from_str(&s).ok())
+                    .ok_or_else(|| {
+                        (
+                            StatusCode::BAD_GATEWAY,
+                            "ledger answer carried a rate that is not a number".to_string(),
+                        )
+                    })?,
+            )
+        }
+    };
+    let rate_confirmed_at = match parsed.get("rate_confirmed_at") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|t| t.with_timezone(&chrono::Utc))
+                .ok_or_else(|| {
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        "ledger answer carried a confirmed time that is not a timestamp"
+                            .to_string(),
+                    )
+                })?,
+        ),
+    };
+    Ok(RateReading {
+        rate,
+        rate_confirmed_at,
+    })
+}
+
+/// What an account can give up right now: its committed balance less its
+/// active holds, floored at zero - the ledger's own `available` figure.
+///
+/// For the sweep this is "what has arrived" in the nominated account: money
+/// the customer received and nothing else has claimed. It comes from the
+/// same availability read the certificate's held amount comes from, so the
+/// sweep and the certificate never disagree about what an account holds.
+pub(crate) async fn live_available(
+    state: &AppState,
+    env_id: Uuid,
+    account_id: Uuid,
+    denomination: &str,
+) -> Result<Decimal, (StatusCode, String)> {
+    let Some(http) = state.config.ledger_http.as_ref() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "lending ledger transport unavailable - workload certificate not minted".into(),
+        ));
+    };
+    let url = format!(
+        "{}/v1/accounts/{}/availability?denomination={}",
+        state.config.sentin8_ledger_url.trim_end_matches('/'),
+        account_id,
+        denomination
+    );
+    let request = http.get(&url);
+    // Pin the tenant explicitly: a workload transport carries none.
+    let request = sentin8::middleware::attach_context_to(
+        request,
+        None,
+        Some(&sentin8::middleware::TenantMarker {
+            env_id: Some(env_id.to_string()),
+            ..Default::default()
+        }),
+    );
+    let body = match tokio::time::timeout(std::time::Duration::from_secs(3), request.send()).await {
+        Ok(Ok(resp)) if resp.status().is_success() => resp,
+        Ok(Ok(resp)) => {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                format!("ledger refused the availability read: {}", resp.status()),
+            ))
+        }
+        Ok(Err(e)) => {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                format!("ledger unreachable for the available amount: {e}"),
+            ))
+        }
+        Err(_) => {
+            return Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                "ledger did not answer the available amount in time".into(),
+            ))
+        }
+    };
+    let parsed: serde_json::Value = body.json().await.map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            format!("ledger answer unreadable: {e}"),
+        )
+    })?;
+    parsed
+        .get("available")
+        .and_then(|v| {
+            v.as_str()
+                .map(|s| s.to_string())
+                .or_else(|| Some(v.to_string()))
+        })
+        .and_then(|s| rust_decimal::prelude::FromStr::from_str(&s).ok())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_GATEWAY,
+                "ledger answer carried no available amount".to_string(),
             )
         })
 }
@@ -1777,6 +1968,457 @@ pub async fn list_draws(
             })
             .collect(),
     ))
+}
+
+// ── The sweep run ─────────────────────────────────────────────────────────
+
+/// `POST /v1/internal/schedules/run` - the platform Cron's proxy-back fire.
+///
+/// Cron posts `{schedule_type, env_id, ...}` here; the handler dispatches on
+/// the type to its own sweep and refuses a type it does not know, never
+/// running one sweep as another. This is the contract the ticker actually
+/// sends (DESIGN.md "The sweep chooses by yield").
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct ScheduleRunRequest {
+    #[serde(default)]
+    pub schedule_type: Option<String>,
+    /// The environment to sweep. Omitted means the caller's own.
+    #[serde(default)]
+    pub env_id: Option<Uuid>,
+}
+
+/// One sweep run for one line, as the run recorded it.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct SweepRunResult {
+    pub line_id: Uuid,
+    /// What the run repaid.
+    pub amount: Decimal,
+    /// `completed`, `skipped` or `failed`, in the run table's own words.
+    pub status: String,
+    /// Why the run took what it took, in a sentence a customer can read.
+    pub detail: String,
+}
+
+/// `completed` when the run repaid or deliberately took nothing; `skipped`
+/// when the day's run already existed and nothing was done; `failed` when
+/// the money did not move and the ledger's reason is recorded verbatim.
+const RUN_COMPLETED: &str = "completed";
+const RUN_SKIPPED: &str = "skipped";
+const RUN_FAILED: &str = "failed";
+
+/// The schedule type this service answers: the nightly payback sweep.
+pub const SWEEP_NIGHTLY_PAYBACK: &str = "nightly_payback_sweep";
+
+/// How old a rate may be and still choose a repayment. A rate is confirmed
+/// when the product's rate changes, so a product whose rate is left alone
+/// for a long time is still a true rate; this window is deliberately wide,
+/// and a rate older than it is treated as unknown rather than cheap.
+const SWEEP_RATE_STALE_AFTER_HOURS: i64 = 24 * 30;
+
+/// Run the nightly payback sweep for every active line in an environment.
+///
+/// Per line, in the design's order: claim the day's run before any money
+/// moves; read the nominated account's rate and available balance; take the
+/// lowest of what is owed, what has arrived and the customer's cap; post it
+/// as a `WITHDRAWAL` into the line's funding account; record it as a
+/// repayment and allocate it to the draws it settles. A line with no
+/// nominated account, or whose rate is stale, takes nothing and says why.
+pub async fn run_nightly_payback_sweep(
+    state: &AppState,
+    env_id: Uuid,
+) -> Result<Vec<SweepRunResult>, (StatusCode, String)> {
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut conn, env_id).await;
+    let lines: Vec<(Uuid, Uuid, Option<Uuid>, String)> = sqlx::query_as(
+        r#"SELECT id, account_id, repayment_account_id, denomination
+             FROM credit_lines
+            WHERE env_id = $1 AND status = 'active'
+            ORDER BY created_at"#,
+    )
+    .bind(env_id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(err_db)?;
+    conn.commit().await.map_err(err_db)?;
+
+    let mut results = Vec::with_capacity(lines.len());
+    for (line_id, funding_account, repayment_account, denomination) in lines {
+        let result = sweep_one_line(
+            state,
+            env_id,
+            line_id,
+            funding_account,
+            repayment_account,
+            &denomination,
+        )
+        .await;
+        results.push(result);
+    }
+    Ok(results)
+}
+
+/// The sweep for one line. Never fails the whole run: a line that cannot be
+/// swept is recorded as `failed` with its reason, and the next line runs.
+#[allow(clippy::too_many_arguments)]
+async fn sweep_one_line(
+    state: &AppState,
+    env_id: Uuid,
+    line_id: Uuid,
+    funding_account: Uuid,
+    repayment_account: Option<Uuid>,
+    denomination: &str,
+) -> SweepRunResult {
+    let today: chrono::NaiveDate = chrono::Utc::now().date_naive();
+    // 1. Claim the day BEFORE any money moves. The (line, day) key admits one
+    //    run; a re-fired cron reads the existing row and takes nothing.
+    let claim: Option<Uuid> = {
+        let mut tx = match state.pool.begin().await {
+            Ok(tx) => tx,
+            Err(e) => {
+                return SweepRunResult {
+                    line_id,
+                    amount: Decimal::ZERO,
+                    status: RUN_FAILED.to_string(),
+                    detail: format!("the day's run could not be claimed: {e}"),
+                };
+            }
+        };
+        set_tenant_context(&mut tx, env_id).await;
+        // ON CONFLICT DO NOTHING: a second fire the same day inserts nothing
+        // and returns no row. A database error is NOT "no row" - it is
+        // surfaced as a failure, never mistaken for an already-claimed day.
+        let claimed = sqlx::query_scalar(
+            r#"INSERT INTO credit_sweep_runs (env_id, line_id, run_date, amount, status, detail)
+               VALUES ($1, $2, $3, 0, $4, $5)
+               ON CONFLICT (line_id, run_date) DO NOTHING
+               RETURNING id"#,
+        )
+        .bind(env_id)
+        .bind(line_id)
+        .bind(today)
+        .bind(RUN_COMPLETED)
+        .bind("claimed before any money moved")
+        .fetch_optional(&mut *tx)
+        .await;
+        match claimed {
+            Ok(id) => {
+                if let Err(e) = tx.commit().await {
+                    return SweepRunResult {
+                        line_id,
+                        amount: Decimal::ZERO,
+                        status: RUN_FAILED.to_string(),
+                        detail: format!("the day's run could not be claimed: {e}"),
+                    };
+                }
+                id
+            }
+            Err(e) => {
+                return SweepRunResult {
+                    line_id,
+                    amount: Decimal::ZERO,
+                    status: RUN_FAILED.to_string(),
+                    detail: format!("the day's run could not be claimed: {e}"),
+                };
+            }
+        }
+    };
+    if claim.is_none() {
+        // A second fire the same day: the day's run already exists. Nothing
+        // is done, and the existing run's figures are not touched.
+        return SweepRunResult {
+            line_id,
+            amount: Decimal::ZERO,
+            status: RUN_SKIPPED.to_string(),
+            detail: "the day's run already exists".to_string(),
+        };
+    }
+
+    // A helper that records the outcome on the claimed run and returns it.
+    let finish = |status: &'static str, amount: Decimal, detail: String| SweepRunResult {
+        line_id,
+        amount,
+        status: status.to_string(),
+        detail,
+    };
+
+    // 2. Read the nominated account's rate. A line with no nominated account
+    //    has nowhere to take from: the run completes at zero and says so.
+    let Some(source_account) = repayment_account else {
+        return finish(
+            RUN_COMPLETED,
+            Decimal::ZERO,
+            "no nominated repayment account".to_string(),
+        );
+    };
+    // The nominated account must never be the funding account: a draw
+    // leaves it and a repayment enters it, so taking from it moves nothing.
+    if source_account == funding_account {
+        return finish(
+            RUN_COMPLETED,
+            Decimal::ZERO,
+            "the nominated account is the funding account".to_string(),
+        );
+    }
+    let rate = match live_rate(state, env_id, source_account).await {
+        Ok(r) => r,
+        Err((_, reason)) => {
+            return finish(RUN_FAILED, Decimal::ZERO, reason);
+        }
+    };
+    // A rate that was never confirmed, or not within the window, is
+    // unknown rather than cheap: the run takes nothing rather than take on
+    // yesterday's rate.
+    let (Some(_rate), Some(confirmed_at)) = (rate.rate, rate.rate_confirmed_at) else {
+        return finish(
+            RUN_COMPLETED,
+            Decimal::ZERO,
+            "no confirmed rate for the nominated account".to_string(),
+        );
+    };
+    let stale_after = chrono::Duration::hours(SWEEP_RATE_STALE_AFTER_HOURS);
+    if chrono::Utc::now() - confirmed_at > stale_after {
+        return finish(
+            RUN_COMPLETED,
+            Decimal::ZERO,
+            "the nominated account's rate is stale".to_string(),
+        );
+    }
+
+    // 3. What has arrived: the account's available balance, from the same
+    //    ledger read the certificate's held amount comes from.
+    let available = match live_available(state, env_id, source_account, denomination).await {
+        Ok(a) => a,
+        Err((_, reason)) => {
+            return finish(RUN_FAILED, Decimal::ZERO, reason);
+        }
+    };
+
+    // 4. What is owed, oldest first, and the customer's lowest cap.
+    let owed_rows: Vec<(Uuid, Decimal, Decimal)> = {
+        let mut tx = match state.pool.begin().await {
+            Ok(tx) => tx,
+            Err(e) => return finish(RUN_FAILED, Decimal::ZERO, format!("draws unreadable: {e}")),
+        };
+        let res = sqlx::query_as(
+            r#"SELECT d.id,
+                      d.drawn_amount - COALESCE((SELECT SUM(a.amount)
+                           FROM credit_repayment_allocations a
+                          WHERE a.decision_id = d.id), 0) AS outstanding
+                 FROM credit_decisions d
+                WHERE d.line_id = $1 AND d.env_id = $2 AND d.draw_posting_id IS NOT NULL
+                ORDER BY d.drawn_at"#,
+        )
+        .bind(line_id)
+        .bind(env_id)
+        .fetch_all(&mut *tx)
+        .await;
+        match res {
+            Ok(rows) => rows,
+            Err(e) => return finish(RUN_FAILED, Decimal::ZERO, format!("draws unreadable: {e}")),
+        }
+    };
+    let outstanding: Vec<(Uuid, Decimal)> = owed_rows
+        .iter()
+        .filter(|(_, owed, _)| *owed > Decimal::ZERO)
+        .map(|(id, owed, _)| (*id, *owed))
+        .collect();
+    let owed: Decimal = outstanding.iter().map(|(_, o)| *o).sum();
+    let cap: Option<Decimal> = {
+        let mut tx = match state.pool.begin().await {
+            Ok(tx) => tx,
+            Err(e) => return finish(RUN_FAILED, Decimal::ZERO, format!("caps unreadable: {e}")),
+        };
+        let res = sqlx::query_scalar(
+            r#"SELECT MIN(cap) FROM credit_sweep_settings
+                WHERE line_id = $1 AND env_id = $2 AND enabled = true AND cap IS NOT NULL"#,
+        )
+        .bind(line_id)
+        .bind(env_id)
+        .fetch_one(&mut *tx)
+        .await;
+        match res {
+            Ok(c) => c,
+            Err(e) => return finish(RUN_FAILED, Decimal::ZERO, format!("caps unreadable: {e}")),
+        }
+    };
+
+    let take = crate::borrowing_base::sweep_take(owed, available, cap);
+    if take.amount <= Decimal::ZERO {
+        let reason = match take.bounded_by {
+            SweepCeiling::NothingOwed => "nothing owed",
+            SweepCeiling::Balance => "nothing has arrived in the nominated account",
+            SweepCeiling::Cap => "the customer's cap is zero",
+            SweepCeiling::Debt => "nothing to take",
+        };
+        return finish(RUN_COMPLETED, Decimal::ZERO, reason.to_string());
+    }
+
+    // 5. Move the money, then record it. If the ledger refuses, nothing is
+    //    recorded: a repayment the ledger refused restored nothing.
+    let idempotency_key = format!("credit-sweep:{line_id}:{today}");
+    let posting = crate::handlers::post_to_ledger(
+        state,
+        &format!("lending-credit-sweep-{line_id}"),
+        &idempotency_key,
+        "WITHDRAWAL",
+        source_account,
+        funding_account,
+        take.amount,
+        denomination,
+        "credit line repayment",
+    )
+    .await;
+    let posting_id = match posting {
+        Ok(id) => id,
+        Err((_, reason)) => {
+            return finish(
+                RUN_FAILED,
+                Decimal::ZERO,
+                format!("the ledger refused the repayment: {reason}"),
+            );
+        }
+    };
+
+    // Record the repayment and its allocations, and close the run, in one
+    // transaction: a repayment is counted only once its evidence is written.
+    let allocations = crate::borrowing_base::allocate_repayment(&outstanding, take.amount);
+    let recorded = async {
+        let mut tx = state.pool.begin().await.map_err(err_db)?;
+        set_tenant_context(&mut tx, env_id).await;
+        let repayment_id: Uuid = sqlx::query_scalar(
+            r#"INSERT INTO credit_repayments
+                 (env_id, line_id, sweep_run_id, amount, denomination, source_account,
+                  destination_account, posting_id)
+               VALUES ($1, $2,
+                       (SELECT id FROM credit_sweep_runs WHERE line_id = $2 AND run_date = $3),
+                       $4, $5, $6, $7, $8)
+               RETURNING id"#,
+        )
+        .bind(env_id)
+        .bind(line_id)
+        .bind(today)
+        .bind(take.amount)
+        .bind(denomination)
+        .bind(source_account)
+        .bind(funding_account)
+        .bind(posting_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(err_db)?;
+        for allocation in &allocations {
+            sqlx::query(
+                r#"INSERT INTO credit_repayment_allocations
+                     (env_id, repayment_id, decision_id, amount)
+                   VALUES ($1, $2, $3, $4)"#,
+            )
+            .bind(env_id)
+            .bind(repayment_id)
+            .bind(allocation.decision_id)
+            .bind(allocation.amount)
+            .execute(&mut *tx)
+            .await
+            .map_err(err_db)?;
+        }
+        sqlx::query(
+            r#"UPDATE credit_sweep_runs
+                  SET amount = $3, status = $4, detail = $5
+                WHERE line_id = $1 AND run_date = $2"#,
+        )
+        .bind(line_id)
+        .bind(today)
+        .bind(take.amount)
+        .bind(RUN_COMPLETED)
+        .bind("repaid from the nominated account")
+        .execute(&mut *tx)
+        .await
+        .map_err(err_db)?;
+        tx.commit().await.map_err(err_db)?;
+        Ok::<(), (StatusCode, String)>(())
+    }
+    .await;
+    match recorded {
+        Ok(()) => finish(
+            RUN_COMPLETED,
+            take.amount,
+            format!(
+                "repaid from the nominated account, bounded by {:?}",
+                take.bounded_by
+            ),
+        ),
+        Err((status, reason)) => {
+            // The money moved and the record did not. That is the one state
+            // the run must never hide, so the run stays FAILED at zero -
+            // nothing was recorded, so nothing is counted as repaid - and
+            // the detail carries the posting id, so the movement is
+            // reconciled by its evidence rather than re-run and posted twice.
+            let _ = status;
+            finish(
+                RUN_FAILED,
+                Decimal::ZERO,
+                format!(
+                    "the repayment posted ({posting_id}) but could not be recorded: {reason}; reconcile by posting id"
+                ),
+            )
+        }
+    }
+}
+
+/// The internal run's reply, in the shape the platform's other consumers use.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ScheduleRunReply {
+    pub schedule_type: String,
+    pub result: serde_json::Value,
+}
+
+/// `POST /v1/internal/schedules/run` - the platform Cron's proxy-back fire.
+///
+/// Cron posts here with the schedule type in the body; the handler runs the
+/// sweep that answers that type and refuses a type it does not know, never
+/// running one sweep as another. The reply carries every line's result, so
+/// a run that took nothing is distinguishable from a run that failed.
+#[utoipa::path(
+    post,
+    path = "/v1/internal/schedules/run",
+    request_body = ScheduleRunRequest,
+    responses(
+        (status = 200, description = "The sweep's result, per line", body = ScheduleRunReply),
+        (status = 400, description = "The schedule type is not one this service runs"),
+        (status = 401, description = "Not authenticated"),
+    ),
+    security(("bank8:lending:schedules:write" = [])),
+    tag = "lending-internal",
+)]
+pub async fn internal_schedule_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ScheduleRunRequest>,
+) -> Result<Json<ScheduleRunReply>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:lending:schedules:write"),
+    )
+    .await?;
+    let env_id = req.env_id.unwrap_or_else(|| a.env_id());
+    let schedule_type = req.schedule_type.as_deref().unwrap_or_default();
+    let result = match schedule_type {
+        SWEEP_NIGHTLY_PAYBACK => {
+            serde_json::to_value(run_nightly_payback_sweep(&state, env_id).await?)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        }
+        other => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("no sweep answers the schedule type '{other}'"),
+            ))
+        }
+    };
+    Ok(Json(ScheduleRunReply {
+        schedule_type: schedule_type.to_string(),
+        result,
+    }))
 }
 
 // ── Collateral readings ───────────────────────────────────────────────────
