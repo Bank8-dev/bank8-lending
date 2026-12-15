@@ -27,6 +27,7 @@
 
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 /// One collateral class entry in an LTV ladder.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -372,6 +373,51 @@ pub fn verify_capture(
     DrawVerdict::Draw {
         amount: settled_amount,
     }
+}
+
+/// A repayment spread across the draws it settles, oldest first.
+///
+/// Rules (DESIGN.md invariants 13 and the explainable-allocation rule):
+/// 1. The allocations sum to the repayment EXACTLY. They are produced by
+///    walking, never by dividing, so there is no rounding residual to absorb.
+/// 2. Oldest drawn first: a repayment settles what has been owed the
+///    longest before anything newer, which is the order a customer expects
+///    and the order a statement shows.
+/// 3. A draw is settled at most to what is still outstanding on it, so a
+///    repayment can never over-pay one draw and under-pay the rest.
+/// 4. A repayment larger than everything outstanding returns only what the
+///    draws can take; the caller decides what happens to the surplus, and
+///    this function never invents a draw to absorb it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepaymentAllocation {
+    /// The decision (the draw) this part of the repayment settles.
+    pub decision_id: Uuid,
+    /// How much of the repayment went to that draw.
+    pub amount: Decimal,
+}
+
+pub fn allocate_repayment(
+    outstanding: &[(Uuid, Decimal)],
+    repayment: Decimal,
+) -> Vec<RepaymentAllocation> {
+    let mut remaining = repayment.max(Decimal::ZERO);
+    let mut out = Vec::new();
+    // `outstanding` arrives oldest-first from the caller's query, which is
+    // the order the draws were made in.
+    for (decision_id, owed) in outstanding {
+        if remaining <= Decimal::ZERO {
+            break;
+        }
+        let settle = (*owed).min(remaining);
+        if settle > Decimal::ZERO {
+            out.push(RepaymentAllocation {
+                decision_id: *decision_id,
+                amount: settle,
+            });
+            remaining -= settle;
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1020,5 +1066,87 @@ mod tests {
             verify_capture("approve", dec("25"), dec("-1")),
             DrawVerdict::SettledOutsideDecision
         );
+    }
+
+    // Repayment allocation --------------------------------------
+
+    fn ids() -> (Uuid, Uuid, Uuid) {
+        (
+            Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap(),
+            Uuid::parse_str("00000000-0000-0000-0000-000000000002").unwrap(),
+            Uuid::parse_str("00000000-0000-0000-0000-000000000003").unwrap(),
+        )
+    }
+
+    /// The sum of the allocations is the repayment, to the cent, always.
+    fn total(out: &[RepaymentAllocation]) -> Decimal {
+        out.iter().map(|a| a.amount).sum()
+    }
+
+    #[test]
+    fn a_repayment_settles_the_oldest_draw_first() {
+        let (a, b, _c) = ids();
+        let out = allocate_repayment(&[(a, dec("100")), (b, dec("50"))], dec("120"));
+        // The whole of the oldest draw, then the remainder against the next.
+        assert_eq!(
+            out,
+            vec![
+                RepaymentAllocation {
+                    decision_id: a,
+                    amount: dec("100")
+                },
+                RepaymentAllocation {
+                    decision_id: b,
+                    amount: dec("20")
+                },
+            ]
+        );
+        assert_eq!(total(&out), dec("120"));
+    }
+
+    #[test]
+    fn a_repayment_never_overpays_a_draw() {
+        let (a, b, _c) = ids();
+        // 30 against a 10 draw: the draw takes 10 and the other 20 moves on.
+        let out = allocate_repayment(&[(a, dec("10")), (b, dec("50"))], dec("30"));
+        assert_eq!(total(&out), dec("30"));
+        assert_eq!(out[0].amount, dec("10"));
+        assert_eq!(out[1].amount, dec("20"));
+    }
+
+    #[test]
+    fn a_repayment_larger_than_the_debt_takes_only_what_is_owed() {
+        let (a, b, _c) = ids();
+        let out = allocate_repayment(&[(a, dec("10")), (b, dec("5"))], dec("500"));
+        // It returns 15 and invents nothing to absorb the other 485.
+        assert_eq!(total(&out), dec("15"));
+    }
+
+    #[test]
+    fn a_repayment_of_nothing_allocates_nothing() {
+        let (a, _b, _c) = ids();
+        assert!(allocate_repayment(&[(a, dec("10"))], dec("0")).is_empty());
+        // A negative repayment is not a repayment; it allocates nothing
+        // rather than walking backwards and producing negative draws.
+        assert!(allocate_repayment(&[(a, dec("10"))], dec("-5")).is_empty());
+    }
+
+    #[test]
+    fn a_repayment_against_no_draws_allocates_nothing() {
+        assert!(allocate_repayment(&[], dec("100")).is_empty());
+    }
+
+    #[test]
+    fn allocations_sum_exactly_across_many_draws() {
+        let (a, b, c) = ids();
+        // An amount chosen so a naive division would leave a residual.
+        let out = allocate_repayment(
+            &[(a, dec("33.33")), (b, dec("33.33")), (c, dec("33.34"))],
+            dec("100"),
+        );
+        assert_eq!(total(&out), dec("100"));
+        assert_eq!(out[0].amount, dec("33.33"));
+        assert_eq!(out[1].amount, dec("33.33"));
+        assert_eq!(out[2].amount, dec("33.34"));
     }
 }

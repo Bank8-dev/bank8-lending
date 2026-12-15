@@ -374,10 +374,13 @@ flowchart TD
 | Duplicate repayment submission | Absorbed by the ledger's idempotency key; the original result is returned. |
 | Schedule generation cannot close to zero | Rejected at preview and at generation (`422`); no plug, no silent residual. |
 | Cycle worker crash | Replays from the Valkey stream; all handlers are idempotent. |
+| Cron retries a sweep run | Absorbed by the `(line, run_date)` unique key; a re-fire returns the recorded run and moves no money twice. |
+| A sweep's ledger posting fails | No repayment is recorded; the run is marked `failed` with the ledger's reason verbatim, and the next run retries, because nothing was half-applied. |
+| A source has no headroom | The run is `completed` at zero: the sweep walked its sources and found nothing to take, which is a result, not a failure. |
 
 ## 7. Concurrency & Performance Model
 
-Pool capped (3–5). The hot path is the daily cycle: accrual and due
+Pool capped (3-5). The hot path is the daily cycle: accrual and due
 marking over the active loan set, batched per environment with a
 bounded page size, single-writer per environment. Repayment is
 per-loan row-locked (`SELECT … FOR UPDATE` on the loan) so two concurrent
@@ -417,6 +420,19 @@ Schedule generation is pure computation and can run concurrently.
     recompute; an unreachable ledger refuses the recompute.
 12. **A line has one funding account.** It is bound when the line opens
     and every hold, draw and release on the line names that account.
+13. **A repayment is a posting, never a number edited by hand.** The
+    sweep repays a line by posting money through the ledger's public API
+    (a `WITHDRAWAL` from the source into the line's funding account) and
+    recording the repayment against the draws it settles. Availability
+    is restored by the posting being recorded, never by writing a
+    smaller drawn figure: a repayment the ledger refused restores
+    nothing.
+14. **The sweep takes only what the customer enabled.** A source that is
+    disabled, or capped, contributes nothing beyond its cap. The order
+    of sources is engine policy and is never the customer's to set.
+15. **A sweep is idempotent per line per day.** One run a line a day,
+    recorded before any money moves, so a re-fired cron reuses the run
+    and cannot repay twice.
 
 ## 9. Testing Strategy
 

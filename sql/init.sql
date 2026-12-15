@@ -591,6 +591,46 @@ CREATE TABLE IF NOT EXISTS lending.credit_sweep_runs (
     UNIQUE (line_id, run_date)
 );
 
+-- A repayment of a line: money that came back in and the draws it settled.
+-- This is what restores availability. The certificate's drawn figure is the
+-- posted draws LESS the repayments allocated against them, so a repayment
+-- is counted only once its posting is recorded: a repayment the ledger
+-- refused restored nothing and is not here.
+-- One row per repayment, carrying the ledger posting as its evidence; the
+-- allocations to individual draws are `credit_repayment_allocations`.
+CREATE TABLE IF NOT EXISTS lending.credit_repayments (
+    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    env_id          UUID NOT NULL,
+    line_id         UUID NOT NULL REFERENCES lending.credit_lines(id),
+    -- The sweep run that made this repayment, when one did.
+    sweep_run_id    UUID REFERENCES lending.credit_sweep_runs(id),
+    amount          NUMERIC(28,10) NOT NULL CHECK (amount > 0),
+    denomination     TEXT NOT NULL,
+    -- The source account the money came from, per the sweep's policy.
+    source_account  UUID NOT NULL,
+    -- The line's own funding account, where the money lands.
+    destination_account UUID NOT NULL,
+    -- The ledger posting: the evidence that the money really moved.
+    posting_id      UUID NOT NULL,
+    repaid_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_lending_credit_repayments_line
+    ON lending.credit_repayments (line_id, repaid_at);
+
+-- How one repayment was spread across the draws it settles. The sum of a
+-- repayment's allocations equals its amount (the explainable-allocation
+-- invariant, the same one every lending repayment obeys).
+CREATE TABLE IF NOT EXISTS lending.credit_repayment_allocations (
+    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    env_id          UUID NOT NULL,
+    repayment_id    UUID NOT NULL REFERENCES lending.credit_repayments(id),
+    decision_id     UUID NOT NULL REFERENCES lending.credit_decisions(id),
+    amount          NUMERIC(28,10) NOT NULL CHECK (amount > 0),
+    UNIQUE (repayment_id, decision_id)
+);
+CREATE INDEX IF NOT EXISTS idx_lending_credit_repay_alloc_decision
+    ON lending.credit_repayment_allocations (decision_id);
+
 -- The sweep-source CATALOG a deployment offers its customers. This is
 -- product vocabulary (a bank decides which sources it lets a customer
 -- sweep from), so it is env-scoped DATA, not a compiled constant: a
@@ -624,7 +664,7 @@ BEGIN
         'credit_lines','credit_collateral_links','credit_collateral_valuations',
         'credit_ltv_policies','borrowing_base_certificates','credit_decisions',
         'credit_line_adjustments','credit_sweep_settings','credit_sweep_runs',
-        'credit_sweep_catalog'
+        'credit_sweep_catalog','credit_repayments','credit_repayment_allocations'
     ] LOOP
         EXECUTE format('ALTER TABLE lending.%I ENABLE ROW LEVEL SECURITY', t);
         EXECUTE format('ALTER TABLE lending.%I FORCE ROW LEVEL SECURITY', t);

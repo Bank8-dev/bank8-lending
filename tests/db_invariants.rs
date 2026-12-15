@@ -1217,6 +1217,9 @@ async fn sweeps_are_idempotent_per_day_and_the_new_tables_force_rls() {
         "credit_line_adjustments",
         "credit_sweep_settings",
         "credit_sweep_runs",
+        "credit_sweep_catalog",
+        "credit_repayments",
+        "credit_repayment_allocations",
     ] {
         let (rls, force_rls, policies): (bool, bool, i64) = sqlx::query_as(
             r#"SELECT c.relrowsecurity, c.relforcerowsecurity,

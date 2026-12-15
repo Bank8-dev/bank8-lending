@@ -756,21 +756,39 @@ pub async fn recompute_certificate(
     // editing a number. The read fails closed: an unreachable ledger refuses
     // the recompute rather than letting a stale figure stand in.
     //
-    // `drawn` is the sum of the line's POSTED draws, not its approved
-    // decisions. A decision is drawn for what settled, which can be less
-    // than it approved, so summing approvals would overstate the figure.
-    // A draw is counted only once its posting is recorded: a draw claimed
-    // but not yet posted has moved no money and must not consume the limit.
+    // `drawn` is the sum of the line's POSTED draws LESS what has been repaid
+    // against them, not its approved decisions. A decision is drawn for what
+    // settled, which can be less than it approved, so summing approvals would
+    // overstate the figure. A draw is counted only once its posting is
+    // recorded: a draw claimed but not yet posted has moved no money and must
+    // not consume the limit. A repayment is subtracted only once ITS posting
+    // is recorded too, so a repayment the ledger refused restores nothing
+    // (DESIGN.md invariant 13): the money has to have come back.
     let held = live_held(&state, env_id, account_id, &denomination).await?;
     let drawn: Decimal = sqlx::query_scalar(
-        r#"SELECT COALESCE(SUM(drawn_amount), 0) FROM credit_decisions
-            WHERE line_id = $1 AND env_id = $2 AND draw_posting_id IS NOT NULL"#,
+        r#"SELECT COALESCE(SUM(d.drawn_amount), 0)
+             FROM credit_decisions d
+            WHERE d.line_id = $1 AND d.env_id = $2 AND d.draw_posting_id IS NOT NULL"#,
     )
     .bind(id)
     .bind(env_id)
     .fetch_one(&mut *tx)
     .await
     .map_err(err_db)?;
+    let repaid: Decimal = sqlx::query_scalar(
+        r#"SELECT COALESCE(SUM(a.amount), 0)
+             FROM credit_repayment_allocations a
+             JOIN credit_repayments r ON r.id = a.repayment_id
+            WHERE r.line_id = $1 AND r.env_id = $2"#,
+    )
+    .bind(id)
+    .bind(env_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(err_db)?;
+    // A draw can never be repaid past what was drawn, so the figure is never
+    // negative; the allocation rules guarantee it and the floor is the guard.
+    let drawn = (drawn - repaid).max(Decimal::ZERO);
 
     let computed: ComputedCertificate =
         borrowing_base::compute_certificate(&policy, &readings, drawn, held)
