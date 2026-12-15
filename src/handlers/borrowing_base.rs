@@ -254,6 +254,58 @@ pub struct TargetEnvQuery {
     pub target_env_id: Option<String>,
 }
 
+/// Confirm the caller may act on a line, and return the line's own row.
+///
+/// The rule (DESIGN.md invariant 16): a CUSTOMER reaches only their own
+/// line, bound by the token's subject and never by anything in the request;
+/// a SERVICE token is not bound, because the switch, the feeds and the
+/// nightly sweep act for the bank and legitimately name any line.
+///
+/// A customer naming a line that is not theirs is answered not-found - the
+/// same answer an unknown line gets - so the route does not reveal that
+/// the line exists. Row-level security cannot supply this rule: it scopes
+/// rows to an environment and does not know a customer.
+pub async fn owned_line(
+    conn: &mut sqlx::PgConnection,
+    a: &crate::auth::AuthContext,
+    line_id: Uuid,
+    env_id: Uuid,
+) -> Result<sqlx::postgres::PgRow, (StatusCode, String)> {
+    if a.claims.token_tp == "m2m" {
+        return sqlx::query("SELECT id FROM credit_lines WHERE id = $1 AND env_id = $2")
+            .bind(line_id)
+            .bind(env_id)
+            .fetch_optional(conn)
+            .await
+            .map_err(err_db)?
+            .ok_or_else(|| not_found(line_id));
+    }
+    let customer: Uuid = a.claims.sub.parse().map_err(|_| {
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "the session has no user id".into(),
+        )
+    })?;
+    sqlx::query("SELECT id FROM credit_lines WHERE id = $1 AND env_id = $2 AND customer_id = $3")
+        .bind(line_id)
+        .bind(env_id)
+        .bind(customer)
+        .fetch_optional(conn)
+        .await
+        .map_err(err_db)?
+        .ok_or_else(|| not_found(line_id))
+}
+
+/// The one answer a caller gets for a line they may not reach: the same
+/// for an unknown line and for another customer's, so neither can be told
+/// apart.
+fn not_found(line_id: Uuid) -> (StatusCode, String) {
+    (
+        StatusCode::NOT_FOUND,
+        format!("credit line {line_id} not found"),
+    )
+}
+
 /// Resolve and AUTHORIZE the tenant env for an operator request (see
 /// [`TargetEnvQuery`]). The CLI passthrough rides this param because the
 /// ops token resolves to the SYSTEM env: without it the ladder, the
@@ -378,6 +430,8 @@ pub async fn get_line(
     .await?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
     set_tenant_context(&mut conn, a.env_id()).await;
+    // A customer reads only their own line; another customer's is not found.
+    owned_line(&mut conn, &a, id, a.env_id()).await?;
     let row = sqlx::query(&format!(
         "SELECT {LINE_COLUMNS} FROM credit_lines WHERE id = $1 AND env_id = $2"
     ))
@@ -813,6 +867,10 @@ pub async fn get_certificate(
     .await?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
     set_tenant_context(&mut conn, a.env_id()).await;
+    // A customer reads only their own certificate. The guard runs BEFORE
+    // the certificate is read: the "no certificate yet" answer below would
+    // otherwise tell a caller that someone else's line exists.
+    owned_line(&mut conn, &a, id, a.env_id()).await?;
     let row = sqlx::query(
         r#"SELECT id, line_id, as_of, credit_limit, drawn, held, available, rows
              FROM borrowing_base_certificates
@@ -871,6 +929,10 @@ pub async fn recompute_certificate(
     let env_id = resolve_target_env(&a, &teq).await?;
     let mut tx = state.pool.begin().await.map_err(err_db)?;
     set_tenant_context(&mut tx, env_id).await;
+    // A customer may recompute only their own line; the nightly sweep, which
+    // presents a service token, names any line. Another customer's is not
+    // found.
+    owned_line(&mut tx, &a, id, env_id).await?;
 
     // The line must exist and be open.
     let line: Option<(String, Uuid)> = sqlx::query_as(
@@ -1677,6 +1739,8 @@ pub async fn list_sweeps(
     .await?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
     set_tenant_context(&mut conn, a.env_id()).await;
+    // A customer reads only their own line; another customer's is not found.
+    owned_line(&mut conn, &a, id, a.env_id()).await?;
     let rows = sqlx::query(
         "SELECT source, label, enabled, cap FROM credit_sweep_settings WHERE line_id = $1 AND env_id = $2 ORDER BY source",
     )
@@ -1732,6 +1796,9 @@ pub async fn update_sweep(
     .await?;
     let mut tx = state.pool.begin().await.map_err(err_db)?;
     set_tenant_context(&mut tx, a.env_id()).await;
+    // A customer changes only their own line's sources; another customer's
+    // line is not found, and the source is left exactly as it was.
+    owned_line(&mut tx, &a, id, a.env_id()).await?;
     let row = sqlx::query(
         r#"UPDATE credit_sweep_settings
               SET enabled = $3, cap = $4, updated_at = now()
@@ -2459,6 +2526,10 @@ pub async fn land_reading(
     let env_id = resolve_target_env(&a, &teq).await?;
     let mut tx = state.pool.begin().await.map_err(err_db)?;
     set_tenant_context(&mut tx, env_id).await;
+    // A customer may land a reading only on their own line; the collateral
+    // feeds, which present a service token, name any line. Another
+    // customer's is not found.
+    owned_line(&mut tx, &a, id, env_id).await?;
     // Find-or-create the link (a feed lands readings by source ref).
     let link = sqlx::query_scalar::<_, Uuid>(
         r#"INSERT INTO credit_collateral_links (env_id, line_id, source_kind, source_ref)

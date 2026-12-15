@@ -490,6 +490,16 @@ Schedule generation is pure computation and can run concurrently.
 15. **A sweep is idempotent per line per day.** One run a line a day,
     recorded before any money moves, so a re-fired cron reuses the run
     and cannot repay twice.
+16. **A customer reaches only their own line.** Every route a customer
+    calls binds the line to the caller's own identity, taken from the
+    token's subject and never from the request. A customer who names
+    another customer's line receives not-found, the same answer an
+    unknown line receives, so the route does not reveal that the line
+    exists. A service token is not bound: the authorization switch, the
+    collateral feeds and the nightly sweep name any line, because a
+    service acts for the bank and not for one customer. The row-level
+    security on these tables scopes rows to an environment and does not
+    know a customer, so it cannot supply this rule; the query must.
 
 ## 9. Testing Strategy
 
