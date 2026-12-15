@@ -270,19 +270,21 @@ What the sweep does, in order:
    the line's funding account, record it as a repayment, and allocate it to
    the draws it settles.
 
-**A line has one nominated account.** A sweep source is money that ARRIVES -
-a dividend, a payroll deposit - and it arrives in an account. The line names
-that account once, and every enabled source draws from it: the customer
-nominates where their incoming money lands rather than an account per source.
-A source contributes only what has actually arrived there, so a source the
-customer enabled but which has received nothing contributes nothing. The
-line's funding account is never the nominated account: money is drawn from
-the funding account and repaid into it, and taking repayment from the same
-account it funds would move nothing.
+**A line has two accounts, and the customer chooses neither.** A sweep source is money that ARRIVES -
+a dividend, a payroll deposit - and it arrives in an account. A source contributes only what has actually arrived
+there, so a source the customer enabled but which has received nothing contributes nothing.
 
-A reading with no fresh rate, or a line with no nominated account, makes the
-run smaller, never wrong: nothing is taken. If nothing is taken the run
-completes at zero and says so, because nothing taken is a result and not a
+The line's own account is the bank's line-of-credit account for the line's denomination: an internal ledger
+account the bank owns, one per environment, which a customer never sees. A card purchase leaves it on the way
+to the merchant and a repayment enters it, so it carries what customers have drawn and not yet repaid. What one
+customer owes is recorded on the line, never read off this shared account.
+
+The line's repayment account is the customer's own account, bound once when the line opens and never changed by a
+route. The line's own account is never the repayment account: money is drawn from it and repaid into it, and
+taking repayment from the same account it settles through would move nothing.
+
+A reading with no fresh rate, or a line with no repayment account, makes the run smaller, never wrong: nothing is
+taken. If nothing is taken the run completes at zero and says so, because nothing taken is a result and not a
 failure.
 
 ```mermaid
@@ -500,8 +502,19 @@ Schedule generation is pure computation and can run concurrently.
     service acts for the bank and not for one customer. The row-level
     security on these tables scopes rows to an environment and does not
     know a customer, so it cannot supply this rule; the query must.
-
-## 9. Testing Strategy
+17. **A line settles through the bank's line-of-credit account.** The
+    account a line draws from and repays into is an internal ledger
+    account the bank owns for the line's denomination. It is never a
+    customer's account. The ledger's account list and account read
+    answer a customer with customer accounts only, so what a customer
+    has drawn appears on no customer's statement and no customer can
+    reach the account their own card settles through. A line opened
+    against any other account is refused.
+18. **A line repays from the customer's own account, bound once.** The
+    repayment account is the customer's account, recorded when the line
+    opens. No route changes it and no route accepts it from a customer,
+    because a repayment taken from an account the customer did not
+    agree to is a debit they never authorised.
 
 - **Contracts crate** - shared loan/schedule/allocation shapes for the
   SDK facade.
