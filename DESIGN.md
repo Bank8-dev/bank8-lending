@@ -219,13 +219,59 @@ lending contract):
 | `borrowing_base_certificates` | One per (line, day): the day's limit, immutable after issue (`UNIQUE (line_id, as_of)`) - intraday collateral swings never re-price a settled day | holder + env |
 | `credit_decisions` | Every JIT decision with its certificate provenance, outcome, tranche and latency (`UNIQUE (line_id, external_ref)` for callback idempotency) | holder + env |
 | `credit_line_adjustments` | Band transitions (`warning`/`restriction`/`margin_call`/`freeze`/`lifted`) as history, never mutable current-state | env |
-| `credit_sweep_settings` | Which sources may repay a line (copied from the code catalog on open, disabled by default); the waterfall ORDER is engine policy, not customer choice | holder + env |
+| `credit_sweep_settings` | Which places may repay a line (copied from the catalog on open, disabled by default); WHICH one pays is chosen by rate, not by a fixed order - see "The sweep chooses by yield" | holder + env |
 | `credit_sweep_runs` | One sweep execution per (line, day), idempotent | env |
 
 **Capture and the draw.** An approved decision reserves; it does not
 move money. When the acquirer settles the purchase, the authorization
 switch captures it (`bank8-payments`, which settles the ledger hold) and
 lending turns the approved decision into a draw:
+
+**The sweep chooses by yield.** Money moves by one rule in two
+directions: idle money sits where it earns the most, and a repayment is
+taken from where it earns the least, so the best-yielding money stays
+invested. The two are one mechanism, not two features.
+
+The rate is the LEDGER's, never lending's. A deposit product already
+carries its rate as data in the ledger - a flat `interest_rate`, or a
+`rate_tiers` ladder by balance - and the ledger accrues on it daily.
+Lending does not copy that rate and does not infer it; it asks the
+ledger, through the public API, for the effective annual rate of an
+account at a moment, and the ledger answers with the rate its own
+accrual would use. One rate source means the rate a repayment is chosen
+by and the rate the customer is actually paid are the same number.
+
+A rate answer carries WHEN it was observed. A rate is a reading, and a
+reading has an age: a product whose rate has not been confirmed within
+the policy's stale window contributes nothing to the choice, exactly
+as a stale collateral price contributes nothing to the limit. A place
+whose rate is unknown is not treated as the cheapest or the dearest; it
+is not considered. This is the rule that keeps a sweep from taking
+money out of a pot on yesterday's rate.
+
+Locked money is not a repayment source. A term deposit earns more and
+cannot be withdrawn to settle a purchase without a penalty, so it is
+excluded from repayment whatever its rate. Whether idle money may be
+parked in one is a separate, later question.
+
+What the sweep does, in order:
+
+1. Claim the day's run for the line, before any money moves; a second fire
+   the same day reads that run and does nothing.
+2. Ask the ledger for the effective rate and its observed time of every
+   place this customer has enabled.
+3. Discard the stale and the locked; order what remains by rate, lowest
+   first.
+4. Take from the cheapest place until the day's outstanding draws are
+   covered or every place is exhausted, never past a place's cap.
+5. Post each amount taken as a `WITHDRAWAL` from that place into the
+   line's funding account, record it as a repayment, and allocate it to
+   the draws it settles.
+
+A place with no fresh rate makes the run smaller, never wrong: the
+repayment comes from the places that are known. If no place is known,
+the run completes at zero and says so, because nothing was taken is a
+result and not a failure.
 `POST /v1/authorisations/{id}/capture`.
 
 ```mermaid
