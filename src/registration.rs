@@ -9,7 +9,7 @@
 
 use sentin8::registration::{
     AdminScope, AdminUi, AdminUiPage, AuditFinding, ErrorCode, M2mGrant, PgRole, PolicySetDecl,
-    Registration, RelationDecl, ServiceActionEntry, SqlMigration,
+    Registration, RelationDecl, ScheduleDecl, ServiceActionEntry, SqlMigration,
 };
 
 const PG_ROLES: &[PgRole] = &[PgRole {
@@ -425,7 +425,19 @@ pub fn print(section: Option<String>) -> anyhow::Result<()> {
         policies: POLICIES,
         relations: RELATIONS,
         event_triggers: &[],
-        schedules: &[],
+        // The nightly payback sweep (DESIGN.md "The sweep chooses by yield").
+        // It takes from each line's repayment account what has arrived,
+        // within the customer's cap, and posts it into the line. The run is
+        // idempotent per line per day, so a re-fired schedule takes nothing
+        // twice. The internal path is the PREFIX the cron appends its run
+        // route to, and the handler dispatches on the schedule type.
+        schedules: &[ScheduleDecl {
+            schedule_type: "nightly_payback_sweep",
+            cron_expression: "15 3 * * *",
+            timezone: "UTC",
+            target_config: r#"{"internalPath": "/v1/internal"}"#,
+            max_retries: 3,
+        }],
         admin_ui: Some(AdminUi {
             label: "Lending",
             icon: "0xe8a5",

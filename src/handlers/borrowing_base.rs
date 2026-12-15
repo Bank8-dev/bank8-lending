@@ -106,9 +106,16 @@ pub struct DrawResponse {
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct OpenLineRequest {
     pub customer_id: Uuid,
-    /// The ledger account that funds the line. Holds on it reserve against
-    /// the line and a draw posts from it, so a line cannot open without one.
+    /// The bank's line-of-credit account the line settles through (DESIGN.md
+    /// invariant 17). A draw leaves it and a repayment enters it. It is an
+    /// internal ledger account the bank owns, never a customer's account.
     pub account_id: Uuid,
+    /// The customer's own account the line repays from (DESIGN.md invariant
+    /// 18). Bound once, here, and never changed by a route. It is recorded
+    /// when supplied and stays empty otherwise, which leaves the line able
+    /// to draw and unable to be repaid by a sweep.
+    #[serde(default)]
+    pub repayment_account_id: Option<Uuid>,
     pub denomination: String,
     #[serde(default)]
     pub card_id: Option<String>,
@@ -488,14 +495,34 @@ pub async fn open_line(
             )
         })?
     };
+    // The line settles through the bank's line-of-credit account, never a
+    // customer's (DESIGN.md invariant 17). The ledger is asked, never
+    // trusted: a line opened against a customer's account would name as its
+    // settlement account the one account the sweep is forbidden to repay
+    // from, and the customer's statement would carry what they had drawn.
+    let settlement = live_account(&state, a.env_id(), req.account_id).await?;
+    accept_settlement_account(&settlement)?;
+    // The repayment account is the customer's own, and this customer's
+    // (DESIGN.md invariant 18). A repayment taken from an account that is
+    // not theirs would be a debit they never authorised, so the account is
+    // refused unless the ledger names this line's customer as its owner.
+    let repayment = match req.repayment_account_id {
+        None => None,
+        Some(id) => {
+            let acct = live_account(&state, a.env_id(), id).await?;
+            accept_repayment_account(id, req.account_id, customer_id, &acct)?;
+            Some(id)
+        }
+    };
     let row = sqlx::query(&format!(
-        r#"INSERT INTO credit_lines (env_id, customer_id, card_id, account_id, denomination)
-           VALUES ($1, $2, $3, $4, $5) RETURNING {LINE_COLUMNS}"#
+        r#"INSERT INTO credit_lines (env_id, customer_id, card_id, account_id, repayment_account_id, denomination)
+           VALUES ($1, $2, $3, $4, $5, $6) RETURNING {LINE_COLUMNS}"#
     ))
     .bind(a.env_id())
     .bind(customer_id)
     .bind(req.card_id.as_deref().filter(|s| !s.trim().is_empty()))
     .bind(req.account_id)
+    .bind(repayment)
     .bind(req.denomination.trim())
     .fetch_one(&mut *tx)
     .await
@@ -822,6 +849,193 @@ pub(crate) async fn live_available(
                 "ledger answer carried no available amount".to_string(),
             )
         })
+}
+
+/// What the ledger says an account is: its type, and the customer who owns
+/// it. A customer account is owned by a customer; an internal account is
+/// the bank's own and is owned by no customer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountKind {
+    Customer,
+    Internal,
+}
+
+/// An account as the ledger reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LedgerAccount {
+    pub kind: AccountKind,
+    /// The customer who owns the account. `None` for the bank's own
+    /// accounts.
+    pub customer_id: Option<Uuid>,
+}
+
+/// Decide whether an account the ledger reported may settle a line
+/// (DESIGN.md invariant 17). Only the bank's own internal account may. An
+/// account the ledger did not find is refused with the same answer as a
+/// wrong one, so the reply says nothing about which accounts exist.
+pub fn accept_settlement_account(
+    reported: &Option<LedgerAccount>,
+) -> Result<(), (StatusCode, String)> {
+    match reported {
+        Some(LedgerAccount {
+            kind: AccountKind::Internal,
+            ..
+        }) => Ok(()),
+        Some(LedgerAccount {
+            kind: AccountKind::Customer,
+            ..
+        }) => Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "the settlement account must be the bank's own, not a customer's".into(),
+        )),
+        None => Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "the settlement account is not known to the ledger".into(),
+        )),
+    }
+}
+
+/// Decide whether an account the ledger reported may repay a line for a
+/// customer (DESIGN.md invariant 18). It must be a customer account this
+/// customer owns, and it must never be the line's settlement account: a
+/// repayment taken from an account that is not theirs is a debit they
+/// never authorised.
+pub fn accept_repayment_account(
+    repayment_account_id: Uuid,
+    settlement_account_id: Uuid,
+    customer_id: Uuid,
+    reported: &Option<LedgerAccount>,
+) -> Result<(), (StatusCode, String)> {
+    if repayment_account_id == settlement_account_id {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "the repayment account must not be the settlement account".into(),
+        ));
+    }
+    match reported {
+        Some(LedgerAccount {
+            kind: AccountKind::Customer,
+            customer_id: Some(owner),
+        }) if *owner == customer_id => Ok(()),
+        Some(LedgerAccount {
+            kind: AccountKind::Customer,
+            ..
+        }) => Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "the repayment account must be this customer's own account".into(),
+        )),
+        Some(LedgerAccount {
+            kind: AccountKind::Internal,
+            ..
+        }) => Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "the repayment account must be a customer's account, not the bank's".into(),
+        )),
+        None => Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "the repayment account is not known to the ledger".into(),
+        )),
+    }
+}
+
+/// Ask the ledger what an account is. The ledger owns its tables, so this
+/// is a read of its public API and never of its schema (DESIGN.md invariant
+/// 17). An account the ledger does not know, or does not answer for this
+/// environment, is `None`: a caller naming such an account is refused as
+/// naming no account at all, which tells them nothing about accounts that
+/// may exist elsewhere.
+pub(crate) async fn live_account(
+    state: &AppState,
+    env_id: Uuid,
+    account_id: Uuid,
+) -> Result<Option<LedgerAccount>, (StatusCode, String)> {
+    let Some(http) = state.config.ledger_http.as_ref() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "lending ledger transport unavailable - workload certificate not minted".into(),
+        ));
+    };
+    let url = format!(
+        "{}/v1/accounts/{}",
+        state.config.sentin8_ledger_url.trim_end_matches('/'),
+        account_id
+    );
+    let request = http.get(&url);
+    // Pin the tenant explicitly: a workload transport carries none.
+    let request = sentin8::middleware::attach_context_to(
+        request,
+        None,
+        Some(&sentin8::middleware::TenantMarker {
+            env_id: Some(env_id.to_string()),
+            ..Default::default()
+        }),
+    );
+    let resp = match tokio::time::timeout(std::time::Duration::from_secs(3), request.send()).await {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(e)) => {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                format!("ledger unreachable for the account read: {e}"),
+            ))
+        }
+        Err(_) => {
+            return Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                "ledger did not answer the account read in time".into(),
+            ))
+        }
+    };
+    if resp.status() == StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !resp.status().is_success() {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            format!("ledger refused the account read: {}", resp.status()),
+        ));
+    }
+    let parsed: serde_json::Value = resp.json().await.map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            format!("ledger answer unreadable: {e}"),
+        )
+    })?;
+    let account_type = parsed
+        .get("account_type")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_GATEWAY,
+                "ledger answer carried no account type".to_string(),
+            )
+        })?;
+    let customer_id = match parsed.get("customer_id") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .map(|s| s.to_string())
+                .or_else(|| Some(v.to_string()))
+                .and_then(|s| Uuid::parse_str(&s).ok())
+                .ok_or_else(|| {
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        "ledger answer carried an unreadable customer id".to_string(),
+                    )
+                })?,
+        ),
+    };
+    let kind = match account_type.as_str() {
+        "customer" => AccountKind::Customer,
+        "internal" => AccountKind::Internal,
+        other => {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                format!("ledger named an account type lending does not know: {other}"),
+            ))
+        }
+    };
+    Ok(Some(LedgerAccount { kind, customer_id }))
 }
 
 // ── Certificates ─────────────────────────────────────────────────────────

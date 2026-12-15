@@ -3971,7 +3971,7 @@
           "account_id": {
             "type": "string",
             "format": "uuid",
-            "description": "The ledger account that funds the line. Holds on it reserve against\nthe line and a draw posts from it, so a line cannot open without one."
+            "description": "The bank's line-of-credit account the line settles through (DESIGN.md\ninvariant 17). A draw leaves it and a repayment enters it. It is an\ninternal ledger account the bank owns, never a customer's account."
           },
           "card_id": {
             "type": [
@@ -3985,6 +3985,14 @@
           },
           "denomination": {
             "type": "string"
+          },
+          "repayment_account_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The customer's own account the line repays from (DESIGN.md invariant\n18). Bound once, here, and never changed by a route. It is recorded\nwhen supplied and stays empty otherwise, which leaves the line able\nto draw and unable to be repaid by a sweep."
           }
         }
       },
