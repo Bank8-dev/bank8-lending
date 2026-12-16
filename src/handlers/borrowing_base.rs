@@ -250,14 +250,19 @@ pub const SWEEP_SOURCES: &[(&str, &str)] = &[
 /// declares none, so the open engine stays useful before any pack lands and
 /// an existing deployment behaves exactly as before.
 ///
+/// Each source's declared default is carried through: a deployment that
+/// offers a source already participating says so in the catalog, and the
+/// customer's own toggle is the way out. The built-in fallback declares each
+/// source disabled, so a deployment that wrote nothing still starts inert.
+///
 /// Runs on the caller's connection (the tenant context is already set), so
 /// the read is env-scoped by row-level security like every other query.
-async fn load_sweep_catalog(
+pub async fn load_sweep_catalog(
     conn: &mut sqlx::PgConnection,
     env_id: Uuid,
-) -> Result<Vec<(String, String)>, sqlx::Error> {
+) -> Result<Vec<(String, String, bool)>, sqlx::Error> {
     let rows = sqlx::query(
-        r#"SELECT source, label
+        r#"SELECT source, label, enabled_by_default
              FROM credit_sweep_catalog
             WHERE env_id = $1
             ORDER BY display_order, source"#,
@@ -268,12 +273,18 @@ async fn load_sweep_catalog(
     if rows.is_empty() {
         return Ok(SWEEP_SOURCES
             .iter()
-            .map(|(s, l)| (s.to_string(), l.to_string()))
+            .map(|(s, l)| (s.to_string(), l.to_string(), false))
             .collect());
     }
     Ok(rows
         .iter()
-        .map(|r| (r.get::<String, _>("source"), r.get::<String, _>("label")))
+        .map(|r| {
+            (
+                r.get::<String, _>("source"),
+                r.get::<String, _>("label"),
+                r.get::<bool, _>("enabled_by_default"),
+            )
+        })
         .collect())
 }
 
@@ -671,25 +682,29 @@ pub async fn open_line(
         other => err_db(other),
     })?;
 
-    // The new line's sweep settings copy from the CATALOG, disabled: the
-    // customer's list renders every source with its label, and toggling
-    // is a single UPDATE rather than a 404-then-create hop. The catalog is
-    // the deployment's own vocabulary when it declared one, and the
-    // built-in pair otherwise. A catalog row here never duplicates: the
-    // line was just created, so the UNIQUE (line_id, source) key is fresh.
+    // The new line's sweep settings copy from the CATALOG: the customer's
+    // list renders every source with its label, and toggling is a single
+    // UPDATE rather than a 404-then-create hop. Each source starts enabled or
+    // disabled exactly as the catalog declares - a deployment that offers a
+    // source already participating says so there, and the customer's toggle
+    // is the opt-out. The catalog is the deployment's own vocabulary when it
+    // declared one, and the built-in pair otherwise, which declares every
+    // source disabled. A catalog row here never duplicates: the line was just
+    // created, so the UNIQUE (line_id, source) key is fresh.
     let catalog = load_sweep_catalog(&mut tx, a.env_id())
         .await
         .map_err(err_db)?;
-    for (source, label) in &catalog {
+    for (source, label, enabled_by_default) in &catalog {
         sqlx::query(
             r#"INSERT INTO credit_sweep_settings
                  (env_id, line_id, source, label, enabled)
-               VALUES ($1, $2, $3, $4, false)"#,
+               VALUES ($1, $2, $3, $4, $5)"#,
         )
         .bind(a.env_id())
         .bind(row.get::<Uuid, _>("id"))
         .bind(source)
         .bind(label)
+        .bind(*enabled_by_default)
         .execute(&mut *tx)
         .await
         .map_err(err_db)?;
@@ -2803,11 +2818,12 @@ const SWEEP_RATE_STALE_AFTER_HOURS: i64 = 24 * 30;
 /// Run the nightly payback sweep for every active line in an environment.
 ///
 /// Per line, in the design's order: claim the day's run before any money
-/// moves; read the repayment account's rate and available balance; take the
-/// lowest of what is owed, what has arrived and the customer's cap; post it
-/// as a `WITHDRAWAL` into the line's funding account; record it as a
-/// repayment and allocate it to the draws it settles. A repayment account
-/// whose rate is stale takes nothing and says why.
+/// moves; read the customer's consent and the line's outstanding draws, and
+/// take nothing when NO source is enabled; read the repayment account's rate
+/// and available balance; take the lowest of what is owed, what has arrived
+/// and the customer's cap; post it as a `WITHDRAWAL` into the line's funding
+/// account; record it as a repayment and allocate it to the draws it settles.
+/// A repayment account whose rate is stale takes nothing and says why.
 pub async fn run_nightly_payback_sweep(
     state: &AppState,
     env_id: Uuid,
@@ -2840,6 +2856,79 @@ pub async fn run_nightly_payback_sweep(
         results.push(result);
     }
     Ok(results)
+}
+
+/// What the sweep needs from the database for one line: the draws still
+/// outstanding and what the customer allowed.
+///
+/// The seam owns its own transaction AND sets the tenant context, so a caller
+/// cannot read these rows without it. That is not a detail: the row-level
+/// security on these tables knows only the environment, so a query run without
+/// the context sees NO rows - a caller that forgot it would read a customer's
+/// draws as zero and every source as disabled, and the sweep would quietly
+/// repay nothing instead of failing loudly.
+pub async fn sweep_line_state(
+    pool: &sqlx::PgPool,
+    env_id: Uuid,
+    line_id: Uuid,
+) -> Result<(Vec<(Uuid, Decimal)>, crate::borrowing_base::SweepConsent), (StatusCode, String)> {
+    let mut tx = pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut tx, env_id).await;
+    let state = sweep_line_state_on(&mut tx, env_id, line_id)
+        .await
+        .map_err(err_db)?;
+    tx.commit().await.map_err(err_db)?;
+    Ok(state)
+}
+
+/// The reads behind [`sweep_line_state`], on the caller's connection with the
+/// tenant context already set.
+async fn sweep_line_state_on(
+    conn: &mut sqlx::PgConnection,
+    env_id: Uuid,
+    line_id: Uuid,
+) -> Result<(Vec<(Uuid, Decimal)>, crate::borrowing_base::SweepConsent), sqlx::Error> {
+    // The outstanding draws, oldest first: what is owed on each posted draw
+    // is its drawn amount less the allocations already recorded against it.
+    let owed_rows: Vec<(Uuid, Decimal)> = sqlx::query_as(
+        r#"SELECT d.id,
+                  d.drawn_amount - COALESCE((SELECT SUM(a.amount)
+                       FROM credit_repayment_allocations a
+                      WHERE a.decision_id = d.id), 0) AS outstanding
+             FROM credit_decisions d
+            WHERE d.line_id = $1 AND d.env_id = $2 AND d.draw_posting_id IS NOT NULL
+            ORDER BY d.drawn_at"#,
+    )
+    .bind(line_id)
+    .bind(env_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let outstanding: Vec<(Uuid, Decimal)> = owed_rows
+        .into_iter()
+        .filter(|(_, owed)| *owed > Decimal::ZERO)
+        .collect();
+
+    // What the customer allowed: whether ANY source participates, and the
+    // lowest cap across the enabled ones. One query, so the two answers can
+    // never disagree about which sources were read.
+    let (any_enabled, cap): (bool, Option<Decimal>) = sqlx::query_as(
+        r#"SELECT EXISTS (
+                   SELECT 1 FROM credit_sweep_settings
+                    WHERE line_id = $1 AND env_id = $2 AND enabled = true
+               ),
+               (SELECT MIN(cap) FROM credit_sweep_settings
+                 WHERE line_id = $1 AND env_id = $2
+                   AND enabled = true AND cap IS NOT NULL)"#,
+    )
+    .bind(line_id)
+    .bind(env_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    let consent = crate::borrowing_base::SweepConsent {
+        enabled: any_enabled,
+        cap,
+    };
+    Ok((outstanding, consent))
 }
 
 /// The sweep for one line. Never fails the whole run: a line that cannot be
@@ -2926,7 +3015,36 @@ async fn sweep_one_line(
         detail,
     };
 
-    // 2. Read the repayment account's rate.
+    // 2. Read the customer's consent and what is owed, BEFORE asking the
+    //    ledger anything. A line whose sources are all disabled has
+    //    authorised no debit, so the run ends here at zero: it must not fail
+    //    "needs review" because a ledger read was unreachable for an account
+    //    the bank was never allowed to touch.
+    //
+    //    The seam opens its own transaction and sets the tenant context: the
+    //    row-level security on these tables knows only the environment, so a
+    //    read without it sees NO rows - owed would look like zero and every
+    //    source like disabled.
+    let (outstanding, consent) = match sweep_line_state(&state.pool, env_id, line_id).await {
+        Ok(state_of_line) => state_of_line,
+        Err((_, reason)) => {
+            return finish(
+                RUN_FAILED,
+                Decimal::ZERO,
+                format!("draws unreadable: {reason}"),
+            )
+        }
+    };
+    if !consent.enabled {
+        return finish(
+            RUN_COMPLETED,
+            Decimal::ZERO,
+            "the customer has not enabled a repayment source".to_string(),
+        );
+    }
+    let owed: Decimal = outstanding.iter().map(|(_, o)| *o).sum();
+
+    // 3. Read the repayment account's rate.
     let source_account = repayment_account;
     // The repayment account must never be the settlement account: a draw
     // leaves it and a repayment enters it, so taking from it moves nothing.
@@ -2962,7 +3080,7 @@ async fn sweep_one_line(
         );
     }
 
-    // 3. What has arrived: the account's available balance, from the same
+    // 4. What has arrived: the account's available balance, from the same
     //    ledger read the certificate's held amount comes from.
     let available = match live_available(state, env_id, source_account, denomination).await {
         Ok(a) => a,
@@ -2971,58 +3089,11 @@ async fn sweep_one_line(
         }
     };
 
-    // 4. What is owed, oldest first, and the customer's lowest cap.
-    let owed_rows: Vec<(Uuid, Decimal, Decimal)> = {
-        let mut tx = match state.pool.begin().await {
-            Ok(tx) => tx,
-            Err(e) => return finish(RUN_FAILED, Decimal::ZERO, format!("draws unreadable: {e}")),
-        };
-        let res = sqlx::query_as(
-            r#"SELECT d.id,
-                      d.drawn_amount - COALESCE((SELECT SUM(a.amount)
-                           FROM credit_repayment_allocations a
-                          WHERE a.decision_id = d.id), 0) AS outstanding
-                 FROM credit_decisions d
-                WHERE d.line_id = $1 AND d.env_id = $2 AND d.draw_posting_id IS NOT NULL
-                ORDER BY d.drawn_at"#,
-        )
-        .bind(line_id)
-        .bind(env_id)
-        .fetch_all(&mut *tx)
-        .await;
-        match res {
-            Ok(rows) => rows,
-            Err(e) => return finish(RUN_FAILED, Decimal::ZERO, format!("draws unreadable: {e}")),
-        }
-    };
-    let outstanding: Vec<(Uuid, Decimal)> = owed_rows
-        .iter()
-        .filter(|(_, owed, _)| *owed > Decimal::ZERO)
-        .map(|(id, owed, _)| (*id, *owed))
-        .collect();
-    let owed: Decimal = outstanding.iter().map(|(_, o)| *o).sum();
-    let cap: Option<Decimal> = {
-        let mut tx = match state.pool.begin().await {
-            Ok(tx) => tx,
-            Err(e) => return finish(RUN_FAILED, Decimal::ZERO, format!("caps unreadable: {e}")),
-        };
-        let res = sqlx::query_scalar(
-            r#"SELECT MIN(cap) FROM credit_sweep_settings
-                WHERE line_id = $1 AND env_id = $2 AND enabled = true AND cap IS NOT NULL"#,
-        )
-        .bind(line_id)
-        .bind(env_id)
-        .fetch_one(&mut *tx)
-        .await;
-        match res {
-            Ok(c) => c,
-            Err(e) => return finish(RUN_FAILED, Decimal::ZERO, format!("caps unreadable: {e}")),
-        }
-    };
-
-    let take = crate::borrowing_base::sweep_take(owed, available, cap);
+    // 5. Take the lowest of the ceilings, and say which one bound it.
+    let take = crate::borrowing_base::sweep_take(owed, available, &consent);
     if take.amount <= Decimal::ZERO {
         let reason = match take.bounded_by {
+            SweepCeiling::NotOptedIn => "the customer has not enabled a repayment source",
             SweepCeiling::NothingOwed => "nothing owed",
             SweepCeiling::Balance => "nothing has arrived in the repayment account",
             SweepCeiling::Cap => "the customer's cap is zero",
@@ -3031,7 +3102,7 @@ async fn sweep_one_line(
         return finish(RUN_COMPLETED, Decimal::ZERO, reason.to_string());
     }
 
-    // 5. Move the money, then record it. If the ledger refuses, nothing is
+    // 6. Move the money, then record it. If the ledger refuses, nothing is
     //    recorded: a repayment the ledger refused restored nothing.
     let idempotency_key = format!("credit-sweep:{line_id}:{today}");
     let posting = crate::handlers::post_to_ledger(

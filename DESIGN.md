@@ -219,7 +219,7 @@ lending contract):
 | `borrowing_base_certificates` | One per (line, day): the day's limit, immutable after issue (`UNIQUE (line_id, as_of)`) - intraday collateral swings never re-price a settled day | holder + env |
 | `credit_decisions` | Every JIT decision with its certificate provenance, outcome, tranche and latency (`UNIQUE (line_id, external_ref)` for callback idempotency) | holder + env |
 | `credit_line_adjustments` | Band transitions (`warning`/`restriction`/`margin_call`/`freeze`/`lifted`) as history, never mutable current-state | env |
-| `credit_sweep_settings` | Which places may repay a line (copied from the catalog on open, disabled by default); WHICH one pays is chosen by rate, not by a fixed order - see "The sweep chooses by yield" | holder + env |
+| `credit_sweep_settings` | Which places may repay a line (copied from the catalog on open, each as the catalog declares it); WHICH one pays is chosen by rate, not by a fixed order - see "The sweep chooses by yield" | holder + env |
 | `credit_sweep_runs` | One sweep execution per (line, day), idempotent | env |
 
 **Capture and the draw.** An approved decision reserves; it does not
@@ -259,17 +259,36 @@ What the sweep does, in order:
 
 1. Claim the day's run for the line, before any money moves; a second fire
    the same day reads that run and does nothing.
-2. Read the line's repayment account, and ask the ledger for its effective
+2. Read the customer's consent: which of the line's sweep sources are
+   enabled, and the lowest cap across them. A line with NO enabled source
+   takes nothing, because the sweep moves money out of a customer's account
+   only from a source that customer opted into. The read runs under the
+   tenant context like every other read: the row-level security on these
+   tables knows the environment and returns nothing without it, and a query
+   that silently sees no rows would read a customer's consent as a refusal
+   to repay.
+3. Read the line's repayment account, and ask the ledger for its effective
    rate and when that rate was confirmed.
-3. Discard the reading if the rate is stale, or the money is locked. The
-  service-bound repayment account is either a valid place to take from or
-  none.
-4. Take from that place until the day's outstanding draws are covered, the
+4. Discard the reading if the rate is stale, or the money is locked. The
+   service-bound repayment account is either a valid place to take from or
+   none.
+5. Take from that place until the day's outstanding draws are covered, the
    balance is exhausted, or the customer's cap is reached, whichever comes
    first.
-5. Post the amount taken as a `WITHDRAWAL` from the repayment account into
+6. Post the amount taken as a `WITHDRAWAL` from the repayment account into
    the line's funding account, record it as a repayment, and allocate it to
    the draws it settles.
+
+A line opens with its sweep settings copied from the deployment's catalog:
+each source starts enabled or disabled exactly as the catalog declares it,
+because a bank that offers a source and starts it participating is stating
+its default and the customer's toggle is the opt-out.
+
+The catalog is the deployment's vocabulary, not the engine's: a bank decides
+which sources it offers (`credit_sweep_catalog`, written through
+`PUT /v1/credit-sweeps/catalog` from the policy pack). The built-in pair is
+the fallback only when an environment declares none. Replacing the catalog
+governs what a NEW line copies and never rewrites a live customer's opt-in.
 
 **A line has two accounts, and the customer chooses neither.** A sweep source is money that ARRIVES -
 a dividend, a payroll deposit - and it arrives in an account. A source contributes only what has actually arrived
@@ -517,9 +536,17 @@ Schedule generation is pure computation and can run concurrently.
     is restored by the posting being recorded, never by writing a
     smaller drawn figure: a repayment the ledger refused restores
     nothing.
-14. **The sweep takes only what the customer enabled.** A source that is
-    disabled, or capped, contributes nothing beyond its cap. The order
-    of sources is engine policy and is never the customer's to set.
+14. **The sweep takes only what the customer enabled.** A line whose sweep
+    sources are ALL disabled takes nothing, however much has arrived and
+    however much is owed: the customer has authorised no debit. A source
+    that is disabled, or capped, contributes nothing beyond its cap. The
+    order of sources is engine policy and is never the customer's to set.
+    A line's sources start participating exactly as the deployment's sweep
+    catalog declares (`enabled_by_default`), so a bank that offers a source
+    already participating is stating its default and the customer's toggle
+    is the opt-out; the built-in catalog declares every source disabled and
+    the shipped pack ships them disabled, so nothing participates until the
+    customer says so.
 15. **A sweep is idempotent per line per day.** One run a line a day,
     recorded before any money moves, so a re-fired cron reuses the run
     and cannot repay twice.

@@ -22,7 +22,7 @@
 //! silent pass. Run them with `make test-db`.
 
 use bank8_lending_server::handlers::borrowing_base::{
-    certificate_already_issued, held_account_for_line,
+    certificate_already_issued, held_account_for_line, load_sweep_catalog, sweep_line_state,
 };
 use sqlx::Row;
 use uuid::Uuid;
@@ -1241,6 +1241,234 @@ async fn the_held_figure_is_read_from_the_repayment_account() {
             assert_ne!(
                 held_account, settlement_account,
                 "held is never read from the shared settlement account"
+            );
+        })
+    })
+    .await;
+}
+
+/// The sweep reads the line's outstanding draws and the customer's consent
+/// under the tenant context. The row-level security on these tables knows only
+/// the environment, so a read without the context sees NO rows: the sweep
+/// would read owed as zero and every source as disabled and quietly repay
+/// nothing. This asserts the seam the runner calls returns the real figures.
+#[sqlx::test]
+async fn the_sweep_sees_the_owed_draws_and_the_customers_consent() {
+    let Some(pool) = pool().await else { return };
+    let env = Uuid::new_v4();
+
+    // The fixture is COMMITTED, because the seam opens its own transaction and
+    // therefore sees only committed state - exactly as the runner does in
+    // production. The env is fresh per test, so nothing is shared.
+    let line = Uuid::new_v4();
+    let cert = Uuid::new_v4();
+    let draw = rust_decimal::Decimal::from(100i64);
+    let decision = Uuid::new_v4();
+    {
+        let mut tx = pool.begin().await.expect("begin");
+        sqlx::query(
+            "SELECT sentin8_set_tenant_context($1, NULL, NULL, NULL, false, false, false, NULL, 'lending')",
+        )
+        .bind(env)
+        .execute(&mut *tx)
+        .await
+        .expect("tenant context");
+        sqlx::query(
+            r#"INSERT INTO credit_lines (id, env_id, customer_id, account_id, repayment_account_id, denomination)
+               VALUES ($1, $2, $3, $4, $5, 'CAD')"#,
+        )
+        .bind(line)
+        .bind(env)
+        .bind(Uuid::new_v4())
+        .bind(Uuid::new_v4())
+        .bind(Uuid::new_v4())
+        .execute(&mut *tx)
+        .await
+        .expect("open line");
+        sqlx::query(
+            r#"INSERT INTO borrowing_base_certificates
+                 (id, env_id, line_id, as_of, credit_limit, drawn, held,
+                  available, rows, policy_id)
+               VALUES ($1, $2, $3, '2026-12-16', 1000, 0, 0, 1000, '[]', NULL)"#,
+        )
+        .bind(cert)
+        .bind(env)
+        .bind(line)
+        .execute(&mut *tx)
+        .await
+        .expect("certificate");
+        // One posted draw of 100, and two sweep sources: one participating
+        // with a cap, one disabled. Consent is the participating one only.
+        sqlx::query(
+            r#"INSERT INTO credit_decisions
+                 (id, env_id, line_id, certificate_id, external_ref, amount,
+                  outcome, approved_amount, drawn_amount, draw_posting_id, drawn_at)
+               VALUES ($1, $2, $3, $4, 'auth-sweep', $5, 'approve', $5, $5, $6, now())"#,
+        )
+        .bind(decision)
+        .bind(env)
+        .bind(line)
+        .bind(cert)
+        .bind(draw)
+        .bind(Uuid::new_v4())
+        .execute(&mut *tx)
+        .await
+        .expect("posted draw");
+        for (source, enabled, cap) in [("salary", true, Some(50i64)), ("dividend", false, Some(5))]
+        {
+            sqlx::query(
+                r#"INSERT INTO credit_sweep_settings
+                     (env_id, line_id, source, label, enabled, cap)
+                   VALUES ($1, $2, $3, $3, $4, $5)"#,
+            )
+            .bind(env)
+            .bind(line)
+            .bind(source)
+            .bind(enabled)
+            .bind(cap.map(|c| rust_decimal::Decimal::from(c)))
+            .execute(&mut *tx)
+            .await
+            .expect("sweep source");
+        }
+        tx.commit().await.expect("commit fixture");
+    }
+
+    let (outstanding, consent) = sweep_line_state(&pool, env, line)
+        .await
+        .expect("the sweep can read its state");
+    assert_eq!(
+        outstanding,
+        vec![(decision, draw)],
+        "the sweep sees the posted draw it owes"
+    );
+    assert!(consent.enabled, "one source participates");
+    assert_eq!(
+        consent.cap,
+        Some(rust_decimal::Decimal::from(50i64)),
+        "the disabled source's cap does not count"
+    );
+    let total: rust_decimal::Decimal = outstanding.iter().map(|(_, o)| *o).sum();
+    let take = bank8_lending_server::borrowing_base::sweep_take(
+        total,
+        rust_decimal::Decimal::from(500i64),
+        &consent,
+    );
+    assert_eq!(
+        take.amount,
+        rust_decimal::Decimal::from(50i64),
+        "the run takes the enabled source's cap"
+    );
+
+    // A second line whose EVERY source is disabled: the customer never opted
+    // in, so the run takes nothing however much is owed and has arrived. The
+    // catalog default is the only thing that turned participation on, and a
+    // disabled source's cap is not consent.
+    let quiet = Uuid::new_v4();
+    {
+        let mut tx = pool.begin().await.expect("begin");
+        sqlx::query(
+            "SELECT sentin8_set_tenant_context($1, NULL, NULL, NULL, false, false, false, NULL, 'lending')",
+        )
+        .bind(env)
+        .execute(&mut *tx)
+        .await
+        .expect("tenant context");
+        sqlx::query(
+            r#"INSERT INTO credit_lines (id, env_id, customer_id, account_id, repayment_account_id, denomination)
+               VALUES ($1, $2, $3, $4, $5, 'CAD')"#,
+        )
+        .bind(quiet)
+        .bind(env)
+        .bind(Uuid::new_v4())
+        .bind(Uuid::new_v4())
+        .bind(Uuid::new_v4())
+        .execute(&mut *tx)
+        .await
+        .expect("open second line");
+        sqlx::query(
+            r#"INSERT INTO credit_sweep_settings
+                 (env_id, line_id, source, label, enabled, cap)
+               VALUES ($1, $2, 'salary', 'Salary deposits', false, 50)"#,
+        )
+        .bind(env)
+        .bind(quiet)
+        .execute(&mut *tx)
+        .await
+        .expect("disabled source");
+        tx.commit().await.expect("commit quiet fixture");
+    }
+    let (_, quiet_consent) = sweep_line_state(&pool, env, quiet)
+        .await
+        .expect("the sweep can read the quiet line");
+    assert!(
+        !quiet_consent.enabled,
+        "a line with every source disabled has authorised no debit"
+    );
+    let quiet_take = bank8_lending_server::borrowing_base::sweep_take(
+        rust_decimal::Decimal::from(100i64),
+        rust_decimal::Decimal::from(500i64),
+        &quiet_consent,
+    );
+    assert_eq!(
+        quiet_take.amount,
+        rust_decimal::Decimal::ZERO,
+        "an opted-out line is never debited"
+    );
+}
+
+/// The catalog's declared default reaches the line that copies it. A
+/// deployment that offers a source already participating says so in
+/// `enabled_by_default`, and the customer's toggle is the opt-out; the
+/// built-in fallback (an environment that declared no catalog) declares every
+/// source DISABLED, so nothing participates until the customer opts in.
+#[sqlx::test]
+async fn a_new_line_copies_each_source_as_the_catalog_declares_it() {
+    let Some(pool) = pool().await else { return };
+    let env = Uuid::new_v4();
+
+    with_tenant(&pool, env, |conn| {
+        Box::pin(async move {
+            // An environment that declared NO catalog gets the built-in pair,
+            // and every one of them is disabled.
+            let fallback = load_sweep_catalog(&mut *conn, env)
+                .await
+                .expect("built-in catalog");
+            assert!(!fallback.is_empty(), "the fallback pair exists");
+            assert!(
+                fallback.iter().all(|(_, _, enabled)| !enabled),
+                "the built-in fallback declares every source disabled"
+            );
+
+            // A deployment catalog declaring one source participating and one
+            // not: the declared defaults are carried through verbatim.
+            for (source, label, enabled, order) in [
+                ("payroll", "Payroll deposits", true, 0i32),
+                ("dividends", "Dividends", false, 1),
+            ] {
+                sqlx::query(
+                    r#"INSERT INTO credit_sweep_catalog
+                         (env_id, source, label, enabled_by_default, display_order)
+                       VALUES ($1, $2, $3, $4, $5)"#,
+                )
+                .bind(env)
+                .bind(source)
+                .bind(label)
+                .bind(enabled)
+                .bind(order)
+                .execute(&mut *conn)
+                .await
+                .expect("catalog row");
+            }
+            let catalog = load_sweep_catalog(&mut *conn, env)
+                .await
+                .expect("deployment catalog");
+            assert_eq!(
+                catalog,
+                vec![
+                    ("payroll".to_string(), "Payroll deposits".to_string(), true),
+                    ("dividends".to_string(), "Dividends".to_string(), false),
+                ],
+                "the catalog's own ordering and defaults reach the line"
             );
         })
     })

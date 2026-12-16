@@ -420,22 +420,50 @@ pub fn allocate_repayment(
     out
 }
 
+/// What the customer allowed a sweep to take, read from the line's sweep
+/// settings.
+///
+/// `enabled` is whether ANY source is participating. A line opens with its
+/// settings copied from the deployment's catalog and the customer opts in
+/// source by source (DESIGN.md invariant 14), so a line with no enabled
+/// source has authorised no debit and the run takes nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SweepConsent {
+    /// Whether the customer enabled at least one source.
+    pub enabled: bool,
+    /// The lowest cap across the enabled sources, or `None` when none set one.
+    pub cap: Option<Decimal>,
+}
+
+impl SweepConsent {
+    /// The consent a line with every source disabled has: no debit, no cap.
+    pub fn not_opted_in() -> Self {
+        SweepConsent {
+            enabled: false,
+            cap: None,
+        }
+    }
+}
+
 /// What one sweep run may take from the line's repayment account.
 ///
-/// The amount is the LOWEST of three ceilings, and never more:
+/// The amount is the LOWEST of four ceilings, and never more:
 ///
-/// 1. what is owed - the draws still outstanding, so a repayment never
+/// 1. what the customer allowed - a line with NO enabled source takes
+///    nothing, because a sweep moves money out of a customer's account only
+///    from a source that customer opted into;
+/// 2. what is owed - the draws still outstanding, so a repayment never
 ///    exceeds the debt and never leaves a credit balance on the line;
-/// 2. what has arrived - the account's available balance, so the run never
+/// 3. what has arrived - the account's available balance, so the run never
 ///    overdraws the place the customer receives their money in;
-/// 3. what the customer allowed - the lowest cap across the enabled sources,
-///    because a cap is a limit the customer set and a run must honour it even
-///    when more has arrived and more is owed.
+/// 4. the customer's cap - the lowest cap across the enabled sources, because
+///    a cap is a limit the customer set and a run must honour it even when
+///    more has arrived and more is owed.
 ///
-/// A run with nothing owed, nothing arrived, or no fresh rate takes nothing.
-/// That is a smaller repayment and never a wrong one. A negative input is a
-/// caller bug and is clamped to zero rather than allowed to produce a
-/// negative repayment.
+/// A run with nothing owed, nothing arrived, no enabled source or no fresh
+/// rate takes nothing. That is a smaller repayment and never a wrong one. A
+/// negative input is a caller bug and is clamped to zero rather than allowed
+/// to produce a negative repayment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SweepTake {
     /// The amount the run takes.
@@ -448,24 +476,35 @@ pub struct SweepTake {
 /// The ceiling that decided a sweep run's amount.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SweepCeiling {
+    /// The customer enabled no sweep source, so nothing may be taken.
+    NotOptedIn,
     /// Nothing was owed, so nothing needed repaying.
     NothingOwed,
     /// The account held less than was owed.
     Balance,
     /// The customer's cap was lower than both.
     Cap,
-    /// The debt was the smallest of the three: the run repaid everything.
+    /// The debt was the smallest of them all: the run repaid everything.
     Debt,
 }
 
 /// How much one run takes from the repayment account.
 ///
 /// `owed` is the line's outstanding draws, `balance` what the repayment
-/// account holds, and `cap` the lowest cap across the enabled sources, which
-/// is `None` when no source set one.
-pub fn sweep_take(owed: Decimal, balance: Decimal, cap: Option<Decimal>) -> SweepTake {
+/// account holds, and `consent` what the line's sweep settings allow: whether
+/// any source is enabled and the lowest cap across the enabled sources.
+pub fn sweep_take(owed: Decimal, balance: Decimal, consent: &SweepConsent) -> SweepTake {
     let owed = owed.max(Decimal::ZERO);
     let balance = balance.max(Decimal::ZERO);
+    // Consent is checked before the debt: a line whose sources are all
+    // disabled may not be debited whatever it owes, and the reason must say
+    // so rather than reporting a debt ceiling the customer never reached.
+    if !consent.enabled {
+        return SweepTake {
+            amount: Decimal::ZERO,
+            bounded_by: SweepCeiling::NotOptedIn,
+        };
+    }
     if owed <= Decimal::ZERO {
         return SweepTake {
             amount: Decimal::ZERO,
@@ -482,7 +521,7 @@ pub fn sweep_take(owed: Decimal, balance: Decimal, cap: Option<Decimal>) -> Swee
         amount = balance;
         bounded_by = SweepCeiling::Balance;
     }
-    if let Some(cap) = cap {
+    if let Some(cap) = consent.cap {
         let cap = cap.max(Decimal::ZERO);
         if cap < amount {
             amount = cap;
@@ -1224,11 +1263,16 @@ mod tests {
 
     // Sweep take: one run's amount from the repayment account -----------
 
+    /// A customer who enabled a source and set no cap.
+    fn opted_in(cap: Option<Decimal>) -> SweepConsent {
+        SweepConsent { enabled: true, cap }
+    }
+
     #[test]
     fn a_sweep_takes_the_whole_debt_when_nothing_else_limits_it() {
         // More has arrived than is owed, and the customer set no cap: the
         // run repays everything, and the reason says so.
-        let take = sweep_take(dec("120"), dec("500"), None);
+        let take = sweep_take(dec("120"), dec("500"), &opted_in(None));
         assert_eq!(take.amount, dec("120"));
         assert_eq!(take.bounded_by, SweepCeiling::Debt);
     }
@@ -1237,7 +1281,7 @@ mod tests {
     fn a_sweep_never_takes_more_than_the_account_holds() {
         // The customer received less than they owe: the run takes what
         // arrived and leaves the rest of the debt standing.
-        let take = sweep_take(dec("120"), dec("80"), None);
+        let take = sweep_take(dec("120"), dec("80"), &opted_in(None));
         assert_eq!(take.amount, dec("80"));
         assert_eq!(take.bounded_by, SweepCeiling::Balance);
     }
@@ -1246,23 +1290,23 @@ mod tests {
     fn a_sweep_honours_the_customers_cap() {
         // The customer allowed 50, though 80 arrived and 120 is owed: the
         // cap wins, because it is the customer's own limit.
-        let take = sweep_take(dec("120"), dec("80"), Some(dec("50")));
+        let take = sweep_take(dec("120"), dec("80"), &opted_in(Some(dec("50"))));
         assert_eq!(take.amount, dec("50"));
         assert_eq!(take.bounded_by, SweepCeiling::Cap);
     }
 
     #[test]
-    fn a_sweep_takes_the_lowest_of_the_three_ceilings() {
+    fn a_sweep_takes_the_lowest_of_the_ceilings() {
         // Balance lower than cap: the balance bounds it.
-        let take = sweep_take(dec("200"), dec("30"), Some(dec("50")));
+        let take = sweep_take(dec("200"), dec("30"), &opted_in(Some(dec("50"))));
         assert_eq!(take.amount, dec("30"));
         assert_eq!(take.bounded_by, SweepCeiling::Balance);
         // Cap lower than balance: the cap bounds it.
-        let take = sweep_take(dec("200"), dec("80"), Some(dec("50")));
+        let take = sweep_take(dec("200"), dec("80"), &opted_in(Some(dec("50"))));
         assert_eq!(take.amount, dec("50"));
         assert_eq!(take.bounded_by, SweepCeiling::Cap);
         // Debt lower than both: the debt bounds it.
-        let take = sweep_take(dec("20"), dec("80"), Some(dec("50")));
+        let take = sweep_take(dec("20"), dec("80"), &opted_in(Some(dec("50"))));
         assert_eq!(take.amount, dec("20"));
         assert_eq!(take.bounded_by, SweepCeiling::Debt);
     }
@@ -1271,7 +1315,7 @@ mod tests {
     fn a_sweep_takes_nothing_when_nothing_is_owed() {
         // A line with nothing outstanding is fully repaid already; the run
         // takes nothing even if the account is full.
-        let take = sweep_take(dec("0"), dec("500"), None);
+        let take = sweep_take(dec("0"), dec("500"), &opted_in(None));
         assert_eq!(take.amount, dec("0"));
         assert_eq!(take.bounded_by, SweepCeiling::NothingOwed);
     }
@@ -1279,9 +1323,24 @@ mod tests {
     #[test]
     fn a_sweep_takes_nothing_from_an_empty_account() {
         // Nothing has arrived: nothing can be taken, and the debt stands.
-        let take = sweep_take(dec("120"), dec("0"), None);
+        let take = sweep_take(dec("120"), dec("0"), &opted_in(None));
         assert_eq!(take.amount, dec("0"));
         assert_eq!(take.bounded_by, SweepCeiling::Balance);
+    }
+
+    #[test]
+    fn a_sweep_takes_nothing_when_the_customer_enabled_no_source() {
+        // A line opens with every source disabled, and the customer opts in
+        // source by source. A run may not debit an account the customer never
+        // authorised, however much has arrived and however much is owed.
+        let take = sweep_take(dec("120"), dec("500"), &SweepConsent::not_opted_in());
+        assert_eq!(take.amount, dec("0"), "no opt-in, no debit");
+        assert_eq!(take.bounded_by, SweepCeiling::NotOptedIn);
+        // Consent is decided before the debt: an opted-out line says it was
+        // not opted in, not that it had nothing owing.
+        let take = sweep_take(dec("0"), dec("500"), &SweepConsent::not_opted_in());
+        assert_eq!(take.amount, dec("0"));
+        assert_eq!(take.bounded_by, SweepCeiling::NotOptedIn);
     }
 
     #[test]
@@ -1289,12 +1348,12 @@ mod tests {
         // A negative balance or cap is a caller bug, never a negative
         // repayment: it is clamped, so the run takes nothing rather than
         // posting a reversal it was never asked for.
-        let take = sweep_take(dec("120"), dec("-5"), None);
+        let take = sweep_take(dec("120"), dec("-5"), &opted_in(None));
         assert_eq!(take.amount, dec("0"));
-        let take = sweep_take(dec("120"), dec("500"), Some(dec("-5")));
+        let take = sweep_take(dec("120"), dec("500"), &opted_in(Some(dec("-5"))));
         assert_eq!(take.amount, dec("0"));
         // A negative debt is not a debt.
-        let take = sweep_take(dec("-10"), dec("500"), None);
+        let take = sweep_take(dec("-10"), dec("500"), &opted_in(None));
         assert_eq!(take.amount, dec("0"));
         assert_eq!(take.bounded_by, SweepCeiling::NothingOwed);
     }
@@ -1303,7 +1362,7 @@ mod tests {
     fn equal_ceilings_name_the_earlier_one_stably() {
         // With the balance and the cap equal, the reason must be the same
         // every run, so a customer is not told a different reason each night.
-        let take = sweep_take(dec("200"), dec("50"), Some(dec("50")));
+        let take = sweep_take(dec("200"), dec("50"), &opted_in(Some(dec("50"))));
         assert_eq!(take.amount, dec("50"));
         assert_eq!(take.bounded_by, SweepCeiling::Balance);
     }

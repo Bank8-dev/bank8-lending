@@ -22,9 +22,11 @@ submitted through the public posting API.
 The borrowing-base credit-line API binds each line to the bank's internal
 line-of-credit account and the customer's verified repayment account. The
 nightly sweep is scheduled through Sentin8:Cron, followed by a nightly
-certificate that issues each active line's daily limit; a customer can
-read the latest repayment date, amount and safe outcome without seeing
-internal ledger details or backend account identifiers.
+certificate that issues each active line's daily limit. The sweep takes
+only from the sources the customer enabled: a line with no enabled source
+is never debited. A customer can read the latest repayment date, amount and
+safe outcome without seeing internal ledger details or backend account
+identifiers.
 
 ## Motivation
 
