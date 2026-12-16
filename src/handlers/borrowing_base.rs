@@ -293,6 +293,114 @@ pub struct TargetEnvQuery {
     pub target_env_id: Option<String>,
 }
 
+/// The lines a caller may list: a customer's own (bound by the token's
+/// subject), or every line in the environment for a service token.
+///
+/// The rule (DESIGN.md invariant 16) applies to a LIST as much as a single
+/// row: an environment filter alone would return every customer's line in
+/// the environment. The caller owns the transaction and tenant context.
+pub async fn lines_for_caller(
+    conn: &mut sqlx::PgConnection,
+    a: &crate::auth::AuthContext,
+    env_id: Uuid,
+) -> Result<Vec<sqlx::postgres::PgRow>, (StatusCode, String)> {
+    match caller_customer(a)? {
+        Some(customer) => sqlx::query(&format!(
+            "SELECT {LINE_COLUMNS} FROM credit_lines WHERE env_id = $1 AND customer_id = $2 ORDER BY created_at"
+        ))
+        .bind(env_id)
+        .bind(customer)
+        .fetch_all(conn)
+        .await
+        .map_err(err_db),
+        None => sqlx::query(&format!(
+            "SELECT {LINE_COLUMNS} FROM credit_lines WHERE env_id = $1 ORDER BY created_at"
+        ))
+        .bind(env_id)
+        .fetch_all(conn)
+        .await
+        .map_err(err_db),
+    }
+}
+
+/// The draws a caller may list: a customer's own (bound through the line's
+/// customer), or every draw in the environment for a service token.
+///
+/// A draw is a POSTED draw, at the amount that settled: the customer's list
+/// must reconcile with the certificate, which counts the same rows. An
+/// approval not yet drawn is a reservation, not a draw, and a draw that
+/// settled for less than it approved shows the settled figure. The merchant
+/// name rides the decision's event payload.
+///
+/// The rule (DESIGN.md invariant 16) applies to a LIST as much as to a
+/// single row: an environment filter alone would return every customer's
+/// purchases. The caller owns the transaction and tenant context.
+pub async fn draws_for_caller(
+    conn: &mut sqlx::PgConnection,
+    a: &crate::auth::AuthContext,
+    env_id: Uuid,
+) -> Result<Vec<sqlx::postgres::PgRow>, (StatusCode, String)> {
+    match caller_customer(a)? {
+        Some(customer) => sqlx::query(
+            r#"SELECT d.id, d.line_id, d.drawn_amount AS amount, d.decided_at, d.tranche,
+                      e.payload->>'merchant' AS merchant
+                 FROM credit_decisions d
+                 JOIN credit_lines l ON l.id = d.line_id AND l.env_id = d.env_id
+                 JOIN LATERAL (
+                   SELECT payload FROM lending.outbox
+                    WHERE event_type LIKE 'bank8:lending:credit:authorisation:%'
+                      AND payload->>'decision_id' = d.id::text
+                    ORDER BY created_at DESC LIMIT 1
+                 ) e ON true
+                WHERE d.env_id = $1 AND d.draw_posting_id IS NOT NULL
+                  AND l.customer_id = $2
+                ORDER BY d.decided_at DESC LIMIT 200"#,
+        )
+        .bind(env_id)
+        .bind(customer)
+        .fetch_all(conn)
+        .await
+        .map_err(err_db),
+        None => sqlx::query(
+            r#"SELECT d.id, d.line_id, d.drawn_amount AS amount, d.decided_at, d.tranche,
+                      e.payload->>'merchant' AS merchant
+                 FROM credit_decisions d
+                 JOIN LATERAL (
+                   SELECT payload FROM lending.outbox
+                    WHERE event_type LIKE 'bank8:lending:credit:authorisation:%'
+                      AND payload->>'decision_id' = d.id::text
+                    ORDER BY created_at DESC LIMIT 1
+                 ) e ON true
+                WHERE d.env_id = $1 AND d.draw_posting_id IS NOT NULL
+                ORDER BY d.decided_at DESC LIMIT 200"#,
+        )
+        .bind(env_id)
+        .fetch_all(conn)
+        .await
+        .map_err(err_db),
+    }
+}
+
+/// The customer whose rows a caller may see, or `None` for a SERVICE token
+/// that is not bound to one customer.
+///
+/// The rule (DESIGN.md invariant 16): a customer sees only their own rows,
+/// bound by the token's subject; a service token (the authorization switch,
+/// the collateral feeds, the nightly sweep) sees any line. Row-level
+/// security cannot supply this: it scopes rows to an environment and does
+/// not know a customer, so every list query carries this filter.
+pub fn caller_customer(a: &crate::auth::AuthContext) -> Result<Option<Uuid>, (StatusCode, String)> {
+    if a.claims.token_tp == "m2m" {
+        return Ok(None);
+    }
+    a.claims.acting_user_uuid().map(Some).ok_or_else(|| {
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "the session has no user id".into(),
+        )
+    })
+}
+
 /// Confirm the caller may act on a line, and return the line's own row.
 ///
 /// The rule (DESIGN.md invariant 16): a CUSTOMER reaches only their own
@@ -310,7 +418,7 @@ pub async fn owned_line(
     line_id: Uuid,
     env_id: Uuid,
 ) -> Result<sqlx::postgres::PgRow, (StatusCode, String)> {
-    if a.claims.token_tp == "m2m" {
+    let Some(customer) = caller_customer(a)? else {
         return sqlx::query("SELECT id FROM credit_lines WHERE id = $1 AND env_id = $2")
             .bind(line_id)
             .bind(env_id)
@@ -318,13 +426,7 @@ pub async fn owned_line(
             .await
             .map_err(err_db)?
             .ok_or_else(|| not_found(line_id));
-    }
-    let customer: Uuid = a.claims.sub.parse().map_err(|_| {
-        (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "the session has no user id".into(),
-        )
-    })?;
+    };
     sqlx::query("SELECT id FROM credit_lines WHERE id = $1 AND env_id = $2 AND customer_id = $3")
         .bind(line_id)
         .bind(env_id)
@@ -404,8 +506,8 @@ pub async fn resolve_target_env(
     }
 }
 
-/// `GET /v1/credit-lines` - the caller's lines (holder-scoped by the
-/// RLS policies; a customer sees only their own).
+/// `GET /v1/credit-lines` - the caller's lines. A customer sees only their
+/// own; a service token sees the environment's (DESIGN.md invariant 16).
 #[utoipa::path(
     get,
     path = "/v1/credit-lines",
@@ -431,13 +533,7 @@ pub async fn list_lines(
     .await?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
     set_tenant_context(&mut conn, a.env_id()).await;
-    let rows = sqlx::query(&format!(
-        "SELECT {LINE_COLUMNS} FROM credit_lines WHERE env_id = $1 ORDER BY created_at"
-    ))
-    .bind(a.env_id())
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(err_db)?;
+    let rows = lines_for_caller(&mut conn, &a, a.env_id()).await?;
     conn.commit().await.map_err(err_db)?;
     Ok(Json(rows.iter().map(row_to_line).collect()))
 }
@@ -2526,23 +2622,7 @@ pub async fn list_draws(
     // draw that settled for less than it approved shows the settled figure.
     // The merchant name rides the decision's event payload (the
     // transparency view's WHERE-did-the-money-go).
-    let rows = sqlx::query(
-        r#"SELECT d.id, d.line_id, d.drawn_amount AS amount, d.decided_at, d.tranche,
-                  e.payload->>'merchant' AS merchant
-             FROM credit_decisions d
-             JOIN LATERAL (
-               SELECT payload FROM lending.outbox
-                WHERE event_type LIKE 'bank8:lending:credit:authorisation:%'
-                  AND payload->>'decision_id' = d.id::text
-                ORDER BY created_at DESC LIMIT 1
-             ) e ON true
-            WHERE d.env_id = $1 AND d.draw_posting_id IS NOT NULL
-            ORDER BY d.decided_at DESC LIMIT 200"#,
-    )
-    .bind(a.env_id())
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(err_db)?;
+    let rows = draws_for_caller(&mut conn, &a, a.env_id()).await?;
     conn.commit().await.map_err(err_db)?;
     Ok(Json(
         rows.iter()

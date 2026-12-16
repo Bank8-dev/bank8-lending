@@ -528,11 +528,18 @@ Schedule generation is pure computation and can run concurrently.
     token's subject and never from the request. A customer who names
     another customer's line receives not-found, the same answer an
     unknown line receives, so the route does not reveal that the line
-    exists. A service token is not bound: the authorization switch, the
-    collateral feeds and the nightly sweep name any line, because a
-    service acts for the bank and not for one customer. The row-level
-    security on these tables scopes rows to an environment and does not
-    know a customer, so it cannot supply this rule; the query must.
+    exists. A LIST route binds every row it returns the same way: the
+    customer's lines, the customer's draws, the customer's sweep
+    settings - each query carries the caller's own customer id, so a
+    customer's list holds exactly their own rows and no one else's. A
+    list that returned every row in the environment would disclose
+    another customer's limit, balance and purchases even though each
+    single-row route is guarded. A service token is not bound: the
+    authorization switch, the collateral feeds and the nightly sweep
+    name any line, because a service acts for the bank and not for one
+    customer. The row-level security on these tables scopes rows to an
+    environment and does not know a customer, so it cannot supply this
+    rule; the query must.
 17. **A line settles through the bank's line-of-credit account.** The
     account a line draws from and repays into is an internal ledger
   account with product type `line_of_credit_account` and the line's

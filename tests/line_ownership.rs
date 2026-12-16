@@ -14,8 +14,11 @@
 //! and does not know a customer, so the check under test is the ONLY
 //! customer boundary on these routes.
 
-use bank8_lending_server::handlers::borrowing_base::owned_line;
+use bank8_lending_server::handlers::borrowing_base::{
+    draws_for_caller, lines_for_caller, owned_line,
+};
 use sentin8::auth::client::{AuthContext, VerifiedClaims};
+use sqlx::Row;
 use uuid::Uuid;
 
 /// The database this suite requires, or a failure saying exactly what to
@@ -231,6 +234,120 @@ async fn a_service_token_cannot_reach_a_missing_line() {
             let (status, _message) =
                 r.expect_err("a service naming a missing line must be refused");
             assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+        })
+    })
+    .await;
+}
+
+/// A customer's LIST holds only their own lines. A single-row route being
+/// guarded is not enough: a list that returned every line in the
+/// environment would disclose another customer's line even though naming it
+/// directly is refused.
+#[tokio::test]
+async fn a_customer_lists_only_their_own_lines() {
+    let pool = pool().await;
+    let env_id = Uuid::new_v4();
+    with_tenant(&pool, env_id, |conn| {
+        Box::pin(async move {
+            let (alice_line, bob_line, alice, bob) = two_customers_lines(conn, env_id).await;
+            let a = customer(alice, env_id);
+            let rows = lines_for_caller(conn, &a, env_id)
+                .await
+                .expect("a customer lists their lines");
+            let ids: Vec<Uuid> = rows.iter().map(|r| r.get::<Uuid, _>("id")).collect();
+            assert!(
+                ids.contains(&alice_line),
+                "a customer's list includes their own line"
+            );
+            assert!(
+                !ids.contains(&bob_line),
+                "a customer's list must not include another customer's line"
+            );
+
+            // A service token is not bound: the switch and the sweep list
+            // every line in the environment.
+            let s = service(env_id);
+            let all = lines_for_caller(conn, &s, env_id)
+                .await
+                .expect("a service lists the environment's lines");
+            let all_ids: Vec<Uuid> = all.iter().map(|r| r.get::<Uuid, _>("id")).collect();
+            assert!(all_ids.contains(&alice_line) && all_ids.contains(&bob_line));
+        })
+    })
+    .await;
+}
+
+/// A customer's DRAWS list holds only their own purchases. The list is
+/// filtered through the line's customer, so a draw on another customer's
+/// line never appears.
+#[tokio::test]
+async fn a_customer_lists_only_their_own_draws() {
+    let pool = pool().await;
+    let env_id = Uuid::new_v4();
+    with_tenant(&pool, env_id, |conn| {
+        Box::pin(async move {
+            let (alice_line, bob_line, alice, _bob) = two_customers_lines(conn, env_id).await;
+            let alice_decision = Uuid::new_v4();
+            let bob_decision = Uuid::new_v4();
+            for (decision, line) in [(alice_decision, alice_line), (bob_decision, bob_line)] {
+                let certificate = sqlx::query_scalar::<_, Uuid>(
+                    r#"INSERT INTO borrowing_base_certificates
+                         (env_id, line_id, as_of, credit_limit, drawn, held,
+                          available, rows, policy_id)
+                       VALUES ($1, $2, CURRENT_DATE, 10000, 0, 0, 10000, '[]', NULL)
+                       RETURNING id"#,
+                )
+                .bind(env_id)
+                .bind(line)
+                .fetch_one(&mut *conn)
+                .await
+                .expect("a certificate for the line");
+                sqlx::query(
+                    r#"INSERT INTO credit_decisions
+                         (id, env_id, line_id, certificate_id, external_ref, amount,
+                          outcome, approved_amount, draw_posting_id, drawn_amount, drawn_at)
+                       VALUES ($1, $2, $3, $4, $5, 500, 'approve', 500, $6, 500, now())"#,
+                )
+                .bind(decision)
+                .bind(env_id)
+                .bind(line)
+                .bind(certificate)
+                .bind(format!("ref-{decision}"))
+                .bind(Uuid::new_v4())
+                .execute(&mut *conn)
+                .await
+                .expect("a drawn decision");
+                // The draw's list joins the authorization event for the
+                // merchant name; without it the draw is not listed.
+                sqlx::query(
+                    r#"INSERT INTO lending.outbox
+                         (env_id, event_type, stream_family, payload)
+                       VALUES ($1, 'bank8:lending:credit:authorisation:approved',
+                               'credit', $2)"#,
+                )
+                .bind(env_id)
+                .bind(serde_json::json!({
+                    "decision_id": decision.to_string(),
+                    "merchant": "Loon8 test merchant",
+                }))
+                .execute(&mut *conn)
+                .await
+                .expect("the authorization event");
+            }
+
+            let a = customer(alice, env_id);
+            let rows = draws_for_caller(conn, &a, env_id)
+                .await
+                .expect("a customer lists their draws");
+            let lines: Vec<Uuid> = rows.iter().map(|r| r.get::<Uuid, _>("line_id")).collect();
+            assert!(
+                lines.contains(&alice_line),
+                "a customer's draws include their own line's"
+            );
+            assert!(
+                !lines.contains(&bob_line),
+                "a customer's draws must not include another customer's line"
+            );
         })
     })
     .await;
