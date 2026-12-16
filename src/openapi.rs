@@ -64,6 +64,7 @@ use crate::handlers;
         handlers::borrowing_base::record_decision_hold,
         handlers::borrowing_base::capture_decision,
         handlers::borrowing_base::list_sweeps,
+        handlers::borrowing_base::get_repayment_status,
         handlers::borrowing_base::update_sweep,
         handlers::borrowing_base::internal_schedule_run,
         handlers::borrowing_base::list_draws,

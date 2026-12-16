@@ -45,8 +45,6 @@ pub struct CreditLineResponse {
     pub id: Uuid,
     pub customer_id: Uuid,
     pub card_id: Option<String>,
-    /// The ledger account that funds the line.
-    pub account_id: Uuid,
     pub status: String,
     pub denomination: String,
 }
@@ -89,6 +87,40 @@ pub struct SweepSettingResponse {
     pub cap: Option<Decimal>,
 }
 
+/// A safe, customer-visible summary of the latest scheduled repayment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RepaymentStatusOutcome {
+    NotRun,
+    Repaid,
+    NothingTaken,
+    NeedsReview,
+}
+
+/// The latest repayment outcome. Internal run detail and ledger errors are
+/// deliberately excluded because a failed local record can follow a posted
+/// ledger movement.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RepaymentStatusResponse {
+    pub run_date: Option<chrono::NaiveDate>,
+    pub amount: Decimal,
+    pub denomination: String,
+    pub outcome: RepaymentStatusOutcome,
+}
+
+/// Map the stored run result to a customer-safe outcome. A failed local
+/// record can follow an accepted ledger posting, so failure means review,
+/// never a claim that no money moved.
+pub fn repayment_status_outcome(status: Option<&str>, amount: Decimal) -> RepaymentStatusOutcome {
+    match status {
+        None => RepaymentStatusOutcome::NotRun,
+        Some(RUN_FAILED) => RepaymentStatusOutcome::NeedsReview,
+        Some(RUN_COMPLETED) if amount > Decimal::ZERO => RepaymentStatusOutcome::Repaid,
+        Some(RUN_COMPLETED | RUN_SKIPPED) => RepaymentStatusOutcome::NothingTaken,
+        Some(_) => RepaymentStatusOutcome::NeedsReview,
+    }
+}
+
 /// A draw as the API returns it (the transparency view's row).
 #[derive(Debug, serde::Serialize, ToSchema)]
 pub struct DrawResponse {
@@ -104,18 +136,15 @@ pub struct DrawResponse {
 
 /// Open a credit line for a customer.
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct OpenLineRequest {
-    pub customer_id: Uuid,
-    /// The bank's line-of-credit account the line settles through (DESIGN.md
-    /// invariant 17). A draw leaves it and a repayment enters it. It is an
-    /// internal ledger account the bank owns, never a customer's account.
-    pub account_id: Uuid,
-    /// The customer's own account the line repays from (DESIGN.md invariant
-    /// 18). Bound once, here, and never changed by a route. It is recorded
-    /// when supplied and stays empty otherwise, which leaves the line able
-    /// to draw and unable to be repaid by a sweep.
-    #[serde(default)]
-    pub repayment_account_id: Option<Uuid>,
+    /// Ledger customer-row id for M2M origination. User sessions derive
+    /// their line owner from the verified token and need not send this.
+    pub customer_id: Option<Uuid>,
+    /// The customer's active account in the line's denomination, verified
+    /// as theirs by the ledger and bound once at line opening (DESIGN.md
+    /// invariant 18). No route changes it and the line API never returns it.
+    pub repayment_account_id: Uuid,
     pub denomination: String,
     #[serde(default)]
     pub card_id: Option<String>,
@@ -194,7 +223,6 @@ fn row_to_line(r: &sqlx::postgres::PgRow) -> CreditLineResponse {
         id: r.get("id"),
         customer_id: r.get("customer_id"),
         card_id: r.get("card_id"),
-        account_id: r.get("account_id"),
         status: r.get("status"),
         denomination: r.get("denomination"),
     }
@@ -486,34 +514,43 @@ pub async fn open_line(
     // customer the write scope must never let them choose whose line
     // they opened - the holder id is the token's subject, nothing else.
     let customer_id = if a.claims.token_tp == "m2m" {
-        req.customer_id
+        req.customer_id.ok_or((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "an M2M line opening must name the ledger customer".into(),
+        ))?
     } else {
-        a.claims.sub.parse::<Uuid>().map_err(|_| {
-            (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "the session has no user id".into(),
-            )
-        })?
+        a.claims.acting_user_uuid().ok_or((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "the session has no user id".into(),
+        ))?
     };
     // The line settles through the bank's line-of-credit account, never a
     // customer's (DESIGN.md invariant 17). The ledger is asked, never
     // trusted: a line opened against a customer's account would name as its
     // settlement account the one account the sweep is forbidden to repay
     // from, and the customer's statement would carry what they had drawn.
-    let settlement = live_account(&state, a.env_id(), req.account_id).await?;
-    accept_settlement_account(&settlement)?;
+    let (ledger_customer_id, auth_user_id) = if a.claims.token_tp == "m2m" {
+        (Some(customer_id), None)
+    } else {
+        (None, Some(customer_id))
+    };
+    let (settlement_id, settlement) =
+        live_settlement_account(&state, a.env_id(), req.denomination.trim()).await?;
+    accept_settlement_account(&Some(settlement), req.denomination.trim())?;
     // The repayment account is the customer's own, and this customer's
     // (DESIGN.md invariant 18). A repayment taken from an account that is
     // not theirs would be a debit they never authorised, so the account is
     // refused unless the ledger names this line's customer as its owner.
-    let repayment = match req.repayment_account_id {
-        None => None,
-        Some(id) => {
-            let acct = live_account(&state, a.env_id(), id).await?;
-            accept_repayment_account(id, req.account_id, customer_id, &acct)?;
-            Some(id)
-        }
-    };
+    let repayment_id = req.repayment_account_id;
+    let acct = live_account(
+        &state,
+        a.env_id(),
+        repayment_id,
+        ledger_customer_id,
+        auth_user_id,
+    )
+    .await?;
+    accept_repayment_account(repayment_id, settlement_id, req.denomination.trim(), &acct)?;
     let row = sqlx::query(&format!(
         r#"INSERT INTO credit_lines (env_id, customer_id, card_id, account_id, repayment_account_id, denomination)
            VALUES ($1, $2, $3, $4, $5, $6) RETURNING {LINE_COLUMNS}"#
@@ -521,8 +558,8 @@ pub async fn open_line(
     .bind(a.env_id())
     .bind(customer_id)
     .bind(req.card_id.as_deref().filter(|s| !s.trim().is_empty()))
-    .bind(req.account_id)
-    .bind(repayment)
+    .bind(settlement_id)
+    .bind(repayment_id)
     .bind(req.denomination.trim())
     .fetch_one(&mut *tx)
     .await
@@ -564,7 +601,7 @@ pub async fn open_line(
         "bank8:lending:credit:line:opened",
         &serde_json::json!({
             "line_id": row.get::<Uuid, _>("id"),
-            "customer_id": req.customer_id,
+            "customer_id": customer_id,
             "denomination": req.denomination.trim(),
         }),
     )
@@ -776,7 +813,7 @@ pub(crate) async fn live_rate(
 /// What an account can give up right now: its committed balance less its
 /// active holds, floored at zero - the ledger's own `available` figure.
 ///
-/// For the sweep this is "what has arrived" in the nominated account: money
+/// For the sweep this is "what has arrived" in the repayment account: money
 /// the customer received and nothing else has claimed. It comes from the
 /// same availability read the certificate's held amount comes from, so the
 /// sweep and the certificate never disagree about what an account holds.
@@ -851,22 +888,29 @@ pub(crate) async fn live_available(
         })
 }
 
-/// What the ledger says an account is: its type, and the customer who owns
-/// it. A customer account is owned by a customer; an internal account is
-/// the bank's own and is owned by no customer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What the ledger says an account is and the facts needed to validate a
+/// line's two accounts.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccountKind {
+    /// An account owned by a bank customer.
     Customer,
+    /// An internal account owned by the bank.
     Internal,
 }
 
 /// An account as the ledger reports it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LedgerAccount {
+    /// Whether this is a customer account or an internal bank account.
     pub kind: AccountKind,
-    /// The customer who owns the account. `None` for the bank's own
-    /// accounts.
-    pub customer_id: Option<Uuid>,
+    /// Whether the ledger matched the requested customer identity.
+    pub owner_matches: bool,
+    /// Ledger product type, when the account belongs to a product.
+    pub product_type: Option<String>,
+    /// The ledger's current account status.
+    pub status: String,
+    /// The account's denomination.
+    pub denomination: String,
 }
 
 /// Decide whether an account the ledger reported may settle a line
@@ -875,12 +919,24 @@ pub struct LedgerAccount {
 /// wrong one, so the reply says nothing about which accounts exist.
 pub fn accept_settlement_account(
     reported: &Option<LedgerAccount>,
+    denomination: &str,
 ) -> Result<(), (StatusCode, String)> {
     match reported {
+        Some(account)
+            if account.kind == AccountKind::Internal
+                && account.product_type.as_deref() == Some("line_of_credit_account")
+                && account.status == "active"
+                && account.denomination == denomination =>
+        {
+            Ok(())
+        }
         Some(LedgerAccount {
             kind: AccountKind::Internal,
             ..
-        }) => Ok(()),
+        }) => Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "the settlement account must be an active line-of-credit account in the line's denomination".into(),
+        )),
         Some(LedgerAccount {
             kind: AccountKind::Customer,
             ..
@@ -903,7 +959,7 @@ pub fn accept_settlement_account(
 pub fn accept_repayment_account(
     repayment_account_id: Uuid,
     settlement_account_id: Uuid,
-    customer_id: Uuid,
+    denomination: &str,
     reported: &Option<LedgerAccount>,
 ) -> Result<(), (StatusCode, String)> {
     if repayment_account_id == settlement_account_id {
@@ -913,16 +969,24 @@ pub fn accept_repayment_account(
         ));
     }
     match reported {
-        Some(LedgerAccount {
-            kind: AccountKind::Customer,
-            customer_id: Some(owner),
-        }) if *owner == customer_id => Ok(()),
+        Some(account)
+            if account.kind == AccountKind::Customer
+                && account.status == "active"
+                && account.denomination == denomination
+                && account.owner_matches =>
+        {
+            Ok(())
+        }
+        Some(account) if account.kind == AccountKind::Customer && !account.owner_matches => Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "the repayment account must be this customer's own account".into(),
+        )),
         Some(LedgerAccount {
             kind: AccountKind::Customer,
             ..
         }) => Err((
             StatusCode::UNPROCESSABLE_ENTITY,
-            "the repayment account must be this customer's own account".into(),
+            "the repayment account must be active and use the line's denomination".into(),
         )),
         Some(LedgerAccount {
             kind: AccountKind::Internal,
@@ -938,6 +1002,115 @@ pub fn accept_repayment_account(
     }
 }
 
+/// Resolve the bank-owned settlement account for a line from the ledger's
+/// internal-account API. The request never supplies an account id. Exactly
+/// one active account of the product type and denomination must exist.
+pub fn select_settlement_account(
+    accounts: &[serde_json::Value],
+    denomination: &str,
+) -> Result<(Uuid, LedgerAccount), (StatusCode, String)> {
+    let matching: Vec<_> = accounts
+        .iter()
+        .filter(|account| {
+            account.get("product_type").and_then(|v| v.as_str()) == Some("line_of_credit_account")
+                && account.get("denomination").and_then(|v| v.as_str()) == Some(denomination)
+                && account.get("status").and_then(|v| v.as_str()) == Some("active")
+        })
+        .collect();
+    if matching.len() != 1 {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the ledger must have exactly one active line-of-credit account for this denomination"
+                .into(),
+        ));
+    }
+    let account = matching[0];
+    let id = account
+        .get("id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_GATEWAY,
+                "ledger settlement account carried an invalid id".to_string(),
+            )
+        })?;
+    Ok((
+        id,
+        LedgerAccount {
+            kind: AccountKind::Internal,
+            owner_matches: false,
+            product_type: Some("line_of_credit_account".into()),
+            status: "active".into(),
+            denomination: denomination.to_string(),
+        },
+    ))
+}
+
+async fn live_settlement_account(
+    state: &AppState,
+    env_id: Uuid,
+    denomination: &str,
+) -> Result<(Uuid, LedgerAccount), (StatusCode, String)> {
+    let Some(http) = state.config.ledger_http.as_ref() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "lending ledger transport unavailable - workload certificate not minted".into(),
+        ));
+    };
+    let url = format!(
+        "{}/v1/internal-accounts?product_type=line_of_credit_account",
+        state.config.sentin8_ledger_url.trim_end_matches('/')
+    );
+    let request = http.get(&url);
+    let request = sentin8::middleware::attach_context_to(
+        request,
+        None,
+        Some(&sentin8::middleware::TenantMarker {
+            env_id: Some(env_id.to_string()),
+            ..Default::default()
+        }),
+    );
+    let response =
+        match tokio::time::timeout(std::time::Duration::from_secs(3), request.send()).await {
+            Ok(Ok(response)) if response.status().is_success() => response,
+            Ok(Ok(response)) => {
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    format!(
+                        "ledger refused the settlement-account read: {}",
+                        response.status()
+                    ),
+                ))
+            }
+            Ok(Err(e)) => {
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    format!("ledger unreachable for the settlement-account read: {e}"),
+                ))
+            }
+            Err(_) => {
+                return Err((
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "ledger did not answer the settlement-account read in time".into(),
+                ))
+            }
+        };
+    let parsed: serde_json::Value = response.json().await.map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            format!("ledger settlement-account answer unreadable: {e}"),
+        )
+    })?;
+    let accounts = parsed.as_array().ok_or_else(|| {
+        (
+            StatusCode::BAD_GATEWAY,
+            "ledger settlement-account answer was not a list".to_string(),
+        )
+    })?;
+    select_settlement_account(accounts, denomination)
+}
+
 /// Ask the ledger what an account is. The ledger owns its tables, so this
 /// is a read of its public API and never of its schema (DESIGN.md invariant
 /// 17). An account the ledger does not know, or does not answer for this
@@ -948,6 +1121,8 @@ pub(crate) async fn live_account(
     state: &AppState,
     env_id: Uuid,
     account_id: Uuid,
+    customer_id: Option<Uuid>,
+    auth_user_id: Option<Uuid>,
 ) -> Result<Option<LedgerAccount>, (StatusCode, String)> {
     let Some(http) = state.config.ledger_http.as_ref() else {
         return Err((
@@ -956,11 +1131,14 @@ pub(crate) async fn live_account(
         ));
     };
     let url = format!(
-        "{}/v1/accounts/{}",
+        "{}/v1/accounts/{}/owner-match",
         state.config.sentin8_ledger_url.trim_end_matches('/'),
         account_id
     );
-    let request = http.get(&url);
+    let request = http.post(&url).json(&serde_json::json!({
+        "customer_id": customer_id,
+        "auth_user_id": auth_user_id,
+    }));
     // Pin the tenant explicitly: a workload transport carries none.
     let request = sentin8::middleware::attach_context_to(
         request,
@@ -975,13 +1153,13 @@ pub(crate) async fn live_account(
         Ok(Err(e)) => {
             return Err((
                 StatusCode::BAD_GATEWAY,
-                format!("ledger unreachable for the account read: {e}"),
+                format!("ledger unreachable for the account owner check: {e}"),
             ))
         }
         Err(_) => {
             return Err((
                 StatusCode::GATEWAY_TIMEOUT,
-                "ledger did not answer the account read in time".into(),
+                "ledger did not answer the account owner check in time".into(),
             ))
         }
     };
@@ -991,41 +1169,28 @@ pub(crate) async fn live_account(
     if !resp.status().is_success() {
         return Err((
             StatusCode::BAD_GATEWAY,
-            format!("ledger refused the account read: {}", resp.status()),
+            format!("ledger refused the account owner check: {}", resp.status()),
         ));
     }
     let parsed: serde_json::Value = resp.json().await.map_err(|e| {
         (
             StatusCode::BAD_GATEWAY,
-            format!("ledger answer unreadable: {e}"),
+            format!("ledger owner-check answer unreadable: {e}"),
         )
     })?;
-    let account_type = parsed
-        .get("account_type")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
+    let Some(account_type) = parsed.get("account_type").and_then(|v| v.as_str()) else {
+        return Ok(None);
+    };
+    let owner_matches = parsed
+        .get("matches")
+        .and_then(|v| v.as_bool())
         .ok_or_else(|| {
             (
                 StatusCode::BAD_GATEWAY,
-                "ledger answer carried no account type".to_string(),
+                "ledger owner-check answer carried no match result".to_string(),
             )
         })?;
-    let customer_id = match parsed.get("customer_id") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(v) => Some(
-            v.as_str()
-                .map(|s| s.to_string())
-                .or_else(|| Some(v.to_string()))
-                .and_then(|s| Uuid::parse_str(&s).ok())
-                .ok_or_else(|| {
-                    (
-                        StatusCode::BAD_GATEWAY,
-                        "ledger answer carried an unreadable customer id".to_string(),
-                    )
-                })?,
-        ),
-    };
-    let kind = match account_type.as_str() {
+    let kind = match account_type {
         "customer" => AccountKind::Customer,
         "internal" => AccountKind::Internal,
         other => {
@@ -1035,7 +1200,37 @@ pub(crate) async fn live_account(
             ))
         }
     };
-    Ok(Some(LedgerAccount { kind, customer_id }))
+    let product_type = parsed
+        .get("product_type")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let status = parsed
+        .get("status")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_GATEWAY,
+                "ledger answer carried no account status".to_string(),
+            )
+        })?
+        .to_string();
+    let denomination = parsed
+        .get("denomination")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_GATEWAY,
+                "ledger answer carried no account denomination".to_string(),
+            )
+        })?
+        .to_string();
+    Ok(Some(LedgerAccount {
+        kind,
+        owner_matches,
+        product_type,
+        status,
+        denomination,
+    }))
 }
 
 // ── Certificates ─────────────────────────────────────────────────────────
@@ -1976,6 +2171,66 @@ pub async fn list_sweeps(
     ))
 }
 
+/// `GET /v1/credit-lines/{id}/repayment-status` - the latest customer-safe
+/// repayment outcome for this line.
+#[utoipa::path(
+    get,
+    path = "/v1/credit-lines/{id}/repayment-status",
+    params(("id" = Uuid, Path, description = "Line id")),
+    responses(
+        (status = 200, description = "Latest repayment outcome; internal detail is never returned", body = RepaymentStatusResponse),
+        (status = 404, description = "Line not found"),
+    ),
+    security(("bank8:lending:credit:sweeps:read" = [])),
+    tag = "sweeps",
+)]
+pub async fn get_repayment_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<RepaymentStatusResponse>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:lending:credit:sweeps:read"),
+    )
+    .await?;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut conn, a.env_id()).await;
+    owned_line(&mut conn, &a, id, a.env_id()).await?;
+    let row = sqlx::query(
+        r#"SELECT l.denomination, r.run_date, r.amount, r.status
+             FROM credit_lines l
+             LEFT JOIN LATERAL (
+                 SELECT run_date, amount, status
+                   FROM credit_sweep_runs
+                  WHERE line_id = l.id AND env_id = l.env_id
+                  ORDER BY run_date DESC
+                  LIMIT 1
+             ) r ON TRUE
+            WHERE l.id = $1 AND l.env_id = $2"#,
+    )
+    .bind(id)
+    .bind(a.env_id())
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(err_db)?;
+    conn.commit().await.map_err(err_db)?;
+    let amount = row
+        .get::<Option<Decimal>, _>("amount")
+        .unwrap_or(Decimal::ZERO);
+    let outcome =
+        repayment_status_outcome(row.get::<Option<String>, _>("status").as_deref(), amount);
+    Ok(Json(RepaymentStatusResponse {
+        run_date: row.get("run_date"),
+        amount,
+        denomination: row.get("denomination"),
+        outcome,
+    }))
+}
+
 /// `PUT /v1/credit-lines/{id}/sweeps/{source}` - toggle one sweep source.
 /// The customer chooses WHICH sources participate; the waterfall ORDER
 /// is the engine's policy and is not settable here.
@@ -2299,18 +2554,18 @@ const SWEEP_RATE_STALE_AFTER_HOURS: i64 = 24 * 30;
 /// Run the nightly payback sweep for every active line in an environment.
 ///
 /// Per line, in the design's order: claim the day's run before any money
-/// moves; read the nominated account's rate and available balance; take the
+/// moves; read the repayment account's rate and available balance; take the
 /// lowest of what is owed, what has arrived and the customer's cap; post it
 /// as a `WITHDRAWAL` into the line's funding account; record it as a
-/// repayment and allocate it to the draws it settles. A line with no
-/// nominated account, or whose rate is stale, takes nothing and says why.
+/// repayment and allocate it to the draws it settles. A repayment account
+/// whose rate is stale takes nothing and says why.
 pub async fn run_nightly_payback_sweep(
     state: &AppState,
     env_id: Uuid,
 ) -> Result<Vec<SweepRunResult>, (StatusCode, String)> {
     let mut conn = state.pool.begin().await.map_err(err_db)?;
     set_tenant_context(&mut conn, env_id).await;
-    let lines: Vec<(Uuid, Uuid, Option<Uuid>, String)> = sqlx::query_as(
+    let lines: Vec<(Uuid, Uuid, Uuid, String)> = sqlx::query_as(
         r#"SELECT id, account_id, repayment_account_id, denomination
              FROM credit_lines
             WHERE env_id = $1 AND status = 'active'
@@ -2346,7 +2601,7 @@ async fn sweep_one_line(
     env_id: Uuid,
     line_id: Uuid,
     funding_account: Uuid,
-    repayment_account: Option<Uuid>,
+    repayment_account: Uuid,
     denomination: &str,
 ) -> SweepRunResult {
     let today: chrono::NaiveDate = chrono::Utc::now().date_naive();
@@ -2422,22 +2677,15 @@ async fn sweep_one_line(
         detail,
     };
 
-    // 2. Read the nominated account's rate. A line with no nominated account
-    //    has nowhere to take from: the run completes at zero and says so.
-    let Some(source_account) = repayment_account else {
-        return finish(
-            RUN_COMPLETED,
-            Decimal::ZERO,
-            "no nominated repayment account".to_string(),
-        );
-    };
-    // The nominated account must never be the funding account: a draw
+    // 2. Read the repayment account's rate.
+    let source_account = repayment_account;
+    // The repayment account must never be the settlement account: a draw
     // leaves it and a repayment enters it, so taking from it moves nothing.
     if source_account == funding_account {
         return finish(
             RUN_COMPLETED,
             Decimal::ZERO,
-            "the nominated account is the funding account".to_string(),
+            "the repayment account is the settlement account".to_string(),
         );
     }
     let rate = match live_rate(state, env_id, source_account).await {
@@ -2453,7 +2701,7 @@ async fn sweep_one_line(
         return finish(
             RUN_COMPLETED,
             Decimal::ZERO,
-            "no confirmed rate for the nominated account".to_string(),
+            "no confirmed rate for the repayment account".to_string(),
         );
     };
     let stale_after = chrono::Duration::hours(SWEEP_RATE_STALE_AFTER_HOURS);
@@ -2461,7 +2709,7 @@ async fn sweep_one_line(
         return finish(
             RUN_COMPLETED,
             Decimal::ZERO,
-            "the nominated account's rate is stale".to_string(),
+            "the repayment account's rate is stale".to_string(),
         );
     }
 
@@ -2527,7 +2775,7 @@ async fn sweep_one_line(
     if take.amount <= Decimal::ZERO {
         let reason = match take.bounded_by {
             SweepCeiling::NothingOwed => "nothing owed",
-            SweepCeiling::Balance => "nothing has arrived in the nominated account",
+            SweepCeiling::Balance => "nothing has arrived in the repayment account",
             SweepCeiling::Cap => "the customer's cap is zero",
             SweepCeiling::Debt => "nothing to take",
         };
@@ -2609,7 +2857,7 @@ async fn sweep_one_line(
         .bind(today)
         .bind(take.amount)
         .bind(RUN_COMPLETED)
-        .bind("repaid from the nominated account")
+        .bind("repaid from the repayment account")
         .execute(&mut *tx)
         .await
         .map_err(err_db)?;
@@ -2622,7 +2870,7 @@ async fn sweep_one_line(
             RUN_COMPLETED,
             take.amount,
             format!(
-                "repaid from the nominated account, bounded by {:?}",
+                "repaid from the repayment account, bounded by {:?}",
                 take.bounded_by
             ),
         ),

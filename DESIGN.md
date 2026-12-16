@@ -259,14 +259,15 @@ What the sweep does, in order:
 
 1. Claim the day's run for the line, before any money moves; a second fire
    the same day reads that run and does nothing.
-2. Read the line's nominated account, and ask the ledger for its effective
+2. Read the line's repayment account, and ask the ledger for its effective
    rate and when that rate was confirmed.
-3. Discard the reading if the rate is stale, or the money is locked. With one
-   nominated account this leaves either one place to take from or none.
+3. Discard the reading if the rate is stale, or the money is locked. The
+  service-bound repayment account is either a valid place to take from or
+  none.
 4. Take from that place until the day's outstanding draws are covered, the
    balance is exhausted, or the customer's cap is reached, whichever comes
    first.
-5. Post the amount taken as a `WITHDRAWAL` from the nominated account into
+5. Post the amount taken as a `WITHDRAWAL` from the repayment account into
    the line's funding account, record it as a repayment, and allocate it to
    the draws it settles.
 
@@ -355,7 +356,7 @@ amortizes once and the availability stays consumed.
 | Borrowing base: lines | `GET/POST /v1/credit-lines`, `GET /v1/credit-lines/{id}` | `bank8:lending:credit:lines:read` / `:write` | `credit:line:opened` |
 | Borrowing base: certificate | `GET /v1/credit-lines/{id}/certificate`, `POST …/{id}/recompute` | `bank8:lending:credit:certificates:read` / `:write` | `credit:certificate:issued` |
 | Borrowing base: decisions | `POST /v1/authorisations`, `POST /v1/authorisations/{id}/capture` | `bank8:lending:credit:decisions:write` | `credit:authorisation:{approved,declined}`, `credit:draw:posted` |
-| Borrowing base: sweeps | `GET /v1/credit-lines/{id}/sweeps`, `PUT …/{id}/sweeps/{source}` | `bank8:lending:credit:sweeps:read` / `:write` | `credit:sweep:{completed,skipped}` |
+| Borrowing base: sweeps | `GET /v1/credit-lines/{id}/sweeps`, `PUT …/{id}/sweeps/{source}`, `GET …/{id}/repayment-status` (latest customer-safe outcome) | `bank8:lending:credit:sweeps:read` / `:write` | `credit:sweep:{completed,skipped}` |
 | Borrowing base: draws | `GET /v1/draws` | `bank8:lending:credit:draws:read` | `credit:draw:posted` |
 | Borrowing base: feeds | `POST /v1/credit-lines/{id}/readings`, `PUT /v1/ltv-policies/{name}` | `bank8:lending:credit:collateral:write` / `bank8:lending:credit:policies:write` | `credit:reading:landed` |
 | Admin/SDUI | `GET /v1/admin/ui/{page}`, `GET /v1/admin/overview` | `bank8:lending:admin` | - |
@@ -504,17 +505,27 @@ Schedule generation is pure computation and can run concurrently.
     know a customer, so it cannot supply this rule; the query must.
 17. **A line settles through the bank's line-of-credit account.** The
     account a line draws from and repays into is an internal ledger
-    account the bank owns for the line's denomination. It is never a
-    customer's account. The ledger's account list and account read
-    answer a customer with customer accounts only, so what a customer
-    has drawn appears on no customer's statement and no customer can
-    reach the account their own card settles through. A line opened
-    against any other account is refused.
+  account with product type `line_of_credit_account` and the line's
+  denomination. Lending resolves the active account through the
+  ledger's public API and binds it when the line opens; the request
+  never accepts this backend account id. It is never a customer's
+  account. The ledger's account list and account read answer a customer
+  with customer accounts only, and the line response returns neither
+  backend account id.
 18. **A line repays from the customer's own account, bound once.** The
-    repayment account is the customer's account, recorded when the line
-    opens. No route changes it and no route accepts it from a customer,
-    because a repayment taken from an account the customer did not
-    agree to is a debit they never authorised.
+  repayment account is required when the line opens, is an active
+  customer account in the line's denomination, and is verified by
+  the ledger as belonging to the line's customer. M2M origination
+  names the ledger customer row; a customer session is matched to
+  that row through the auth-user link. No route changes the account
+  and no route accepts it later from a customer.
+19. **Customers see the sweep outcome, never its internal detail.** The
+  latest status route answers whether a repayment was recorded,
+  nothing was taken, or the outcome needs review, plus its date and
+  amount. It never returns the sweep's internal detail, ledger error,
+  posting id, or either backend account id. A failed local record
+  after the ledger accepted a posting is shown as needing review, not
+  as a claim that no money moved.
 
 - **Contracts crate** - shared loan/schedule/allocation shapes for the
   SDK facade.

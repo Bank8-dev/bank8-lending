@@ -1078,10 +1078,11 @@ async fn certificate_recompute_absorbs_into_the_same_day() {
     with_tenant(&pool, env, |conn| {
         Box::pin(async move {
             let line = sqlx::query_scalar::<_, Uuid>(
-                r#"INSERT INTO credit_lines (env_id, customer_id, account_id, denomination)
-                   VALUES ($1, $2, $3, 'USD') RETURNING id"#,
+                     r#"INSERT INTO credit_lines (env_id, customer_id, account_id, repayment_account_id, denomination)
+                         VALUES ($1, $2, $3, $4, 'USD') RETURNING id"#,
             )
             .bind(env)
+            .bind(Uuid::new_v4())
             .bind(Uuid::new_v4())
             .bind(Uuid::new_v4())
             .fetch_one(&mut *conn)
@@ -1139,10 +1140,11 @@ async fn decision_retry_absorbs_into_the_original_row() {
     with_tenant(&pool, env, |conn| {
         Box::pin(async move {
             let line = sqlx::query_scalar::<_, Uuid>(
-                r#"INSERT INTO credit_lines (env_id, customer_id, account_id, denomination)
-                   VALUES ($1, $2, $3, 'USD') RETURNING id"#,
+                     r#"INSERT INTO credit_lines (env_id, customer_id, account_id, repayment_account_id, denomination)
+                         VALUES ($1, $2, $3, $4, 'USD') RETURNING id"#,
             )
             .bind(env)
+            .bind(Uuid::new_v4())
             .bind(Uuid::new_v4())
             .bind(Uuid::new_v4())
             .fetch_one(&mut *conn)
@@ -1244,10 +1246,11 @@ async fn sweeps_are_idempotent_per_day_and_the_new_tables_force_rls() {
     with_tenant(&pool, env, |conn| {
         Box::pin(async move {
             let line = sqlx::query_scalar::<_, Uuid>(
-                r#"INSERT INTO credit_lines (env_id, customer_id, account_id, denomination)
-                   VALUES ($1, $2, $3, 'USD') RETURNING id"#,
+                     r#"INSERT INTO credit_lines (env_id, customer_id, account_id, repayment_account_id, denomination)
+                         VALUES ($1, $2, $3, $4, 'USD') RETURNING id"#,
             )
             .bind(env)
+            .bind(Uuid::new_v4())
             .bind(Uuid::new_v4())
             .bind(Uuid::new_v4())
             .fetch_one(&mut *conn)

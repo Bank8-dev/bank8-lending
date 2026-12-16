@@ -420,7 +420,7 @@ pub fn allocate_repayment(
     out
 }
 
-/// What one sweep run may take from the line's nominated account.
+/// What one sweep run may take from the line's repayment account.
 ///
 /// The amount is the LOWEST of three ceilings, and never more:
 ///
@@ -458,9 +458,9 @@ pub enum SweepCeiling {
     Debt,
 }
 
-/// How much one run takes from the nominated account.
+/// How much one run takes from the repayment account.
 ///
-/// `owed` is the line's outstanding draws, `balance` what the nominated
+/// `owed` is the line's outstanding draws, `balance` what the repayment
 /// account holds, and `cap` the lowest cap across the enabled sources, which
 /// is `None` when no source set one.
 pub fn sweep_take(owed: Decimal, balance: Decimal, cap: Option<Decimal>) -> SweepTake {
@@ -1222,7 +1222,7 @@ mod tests {
         assert_eq!(out[2].amount, dec("33.34"));
     }
 
-    // Sweep take: one run's amount from the nominated account -----------
+    // Sweep take: one run's amount from the repayment account -----------
 
     #[test]
     fn a_sweep_takes_the_whole_debt_when_nothing_else_limits_it() {

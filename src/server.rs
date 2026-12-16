@@ -186,6 +186,10 @@ pub fn routes(router: axum::Router<AppState>, state: AppState) -> axum::Router<A
             get(handlers::borrowing_base::list_sweeps),
         )
         .route(
+            "/v1/credit-lines/{id}/repayment-status",
+            get(handlers::borrowing_base::get_repayment_status),
+        )
+        .route(
             "/v1/credit-lines/{id}/sweeps/{source}",
             axum::routing::put(handlers::borrowing_base::update_sweep),
         )

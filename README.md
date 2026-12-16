@@ -19,6 +19,12 @@ when it is not paid, while the ledger owns the position. Disbursement,
 repayment, fees, accrual, and write-off are all ledger posting batches
 submitted through the public posting API.
 
+The borrowing-base credit-line API binds each line to the bank's internal
+line-of-credit account and the customer's verified repayment account. The
+nightly sweep is scheduled through Sentin8:Cron; a customer can read the
+latest repayment date, amount and safe outcome without seeing internal
+ledger details or backend account identifiers.
+
 ## Motivation
 
 A core ledger can hold a loan-shaped account, but a bank needs the

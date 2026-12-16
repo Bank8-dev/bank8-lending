@@ -100,10 +100,11 @@ fn dec(s: &str) -> Decimal {
 /// Seed a credit line and return its id.
 async fn seed_line(conn: &mut sqlx::PgConnection, env: Uuid) -> Uuid {
     sqlx::query_scalar::<_, Uuid>(
-        r#"INSERT INTO credit_lines (env_id, customer_id, account_id, denomination)
-           VALUES ($1, $2, $3, 'CAD') RETURNING id"#,
+          r#"INSERT INTO credit_lines (env_id, customer_id, account_id, repayment_account_id, denomination)
+              VALUES ($1, $2, $3, $4, 'CAD') RETURNING id"#,
     )
     .bind(env)
+    .bind(Uuid::new_v4())
     .bind(Uuid::new_v4())
     .bind(Uuid::new_v4())
     .fetch_one(&mut *conn)

@@ -77,7 +77,7 @@ below is the only correct one and must not be inverted:
 | Schedules | generation and revisions | `bank8:lending:schedules:*` |
 | Collections | delinquency, worklist | `bank8:lending:collections:*` |
 | Collateral | collateral and guarantors | `bank8:lending:collateral:*` |
-| Credit lines | borrowing-base lines, certificates, decisions, sweeps, draws | `bank8:lending:credit:*` |
+| Credit lines | borrowing-base lines, certificates, decisions, sweeps, draws; the service resolves an internal line-of-credit settlement account and binds a ledger-verified customer repayment account at opening | `bank8:lending:credit:*` |
 
 ## Further reading
 

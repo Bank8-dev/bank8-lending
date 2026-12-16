@@ -1296,6 +1296,47 @@
         ]
       }
     },
+    "/v1/credit-lines/{id}/repayment-status": {
+      "get": {
+        "tags": [
+          "sweeps"
+        ],
+        "summary": "`GET /v1/credit-lines/{id}/repayment-status` - the latest customer-safe\nrepayment outcome for this line.",
+        "operationId": "get_repayment_status",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Line id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Latest repayment outcome; internal detail is never returned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepaymentStatusResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Line not found"
+          }
+        },
+        "security": [
+          {
+            "bank8:lending:credit:sweeps:read": []
+          }
+        ]
+      }
+    },
     "/v1/credit-lines/{id}/sweeps": {
       "get": {
         "tags": [
@@ -3338,16 +3379,10 @@
         "required": [
           "id",
           "customer_id",
-          "account_id",
           "status",
           "denomination"
         ],
         "properties": {
-          "account_id": {
-            "type": "string",
-            "format": "uuid",
-            "description": "The ledger account that funds the line."
-          },
           "card_id": {
             "type": [
               "string",
@@ -3963,16 +3998,10 @@
         "type": "object",
         "description": "Open a credit line for a customer.",
         "required": [
-          "customer_id",
-          "account_id",
+          "repayment_account_id",
           "denomination"
         ],
         "properties": {
-          "account_id": {
-            "type": "string",
-            "format": "uuid",
-            "description": "The bank's line-of-credit account the line settles through (DESIGN.md\ninvariant 17). A draw leaves it and a repayment enters it. It is an\ninternal ledger account the bank owns, never a customer's account."
-          },
           "card_id": {
             "type": [
               "string",
@@ -3980,21 +4009,23 @@
             ]
           },
           "customer_id": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "denomination": {
-            "type": "string"
-          },
-          "repayment_account_id": {
             "type": [
               "string",
               "null"
             ],
             "format": "uuid",
-            "description": "The customer's own account the line repays from (DESIGN.md invariant\n18). Bound once, here, and never changed by a route. It is recorded\nwhen supplied and stays empty otherwise, which leaves the line able\nto draw and unable to be repaid by a sweep."
+            "description": "Ledger customer-row id for M2M origination. User sessions derive\ntheir line owner from the verified token and need not send this."
+          },
+          "denomination": {
+            "type": "string"
+          },
+          "repayment_account_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The customer's active account in the line's denomination, verified\nas theirs by the ledger and bound once at line opening (DESIGN.md\ninvariant 18). No route changes it and the line API never returns it."
           }
-        }
+        },
+        "additionalProperties": false
       },
       "OpenLoanRequest": {
         "type": "object",
@@ -4525,6 +4556,43 @@
             "type": "string",
             "format": "uuid",
             "description": "Customer account the repayment is taken from."
+          }
+        }
+      },
+      "RepaymentStatusOutcome": {
+        "type": "string",
+        "description": "A safe, customer-visible summary of the latest scheduled repayment.",
+        "enum": [
+          "not_run",
+          "repaid",
+          "nothing_taken",
+          "needs_review"
+        ]
+      },
+      "RepaymentStatusResponse": {
+        "type": "object",
+        "description": "The latest repayment outcome. Internal run detail and ledger errors are\ndeliberately excluded because a failed local record can follow a posted\nledger movement.",
+        "required": [
+          "amount",
+          "denomination",
+          "outcome"
+        ],
+        "properties": {
+          "amount": {
+            "type": "string"
+          },
+          "denomination": {
+            "type": "string"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/RepaymentStatusOutcome"
+          },
+          "run_date": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date"
           }
         }
       },

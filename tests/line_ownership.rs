@@ -126,11 +126,12 @@ async fn two_customers_lines(
     let mut lines = Vec::new();
     for customer_id in [alice, bob] {
         let id = sqlx::query_scalar::<_, Uuid>(
-            "INSERT INTO lending.credit_lines (env_id, customer_id, account_id, denomination) \
-             VALUES ($1, $2, $3, 'CAD') RETURNING id",
+            "INSERT INTO lending.credit_lines (env_id, customer_id, account_id, repayment_account_id, denomination) \
+             VALUES ($1, $2, $3, $4, 'CAD') RETURNING id",
         )
         .bind(env_id)
         .bind(customer_id)
+        .bind(Uuid::new_v4())
         .bind(Uuid::new_v4())
         .fetch_one(&mut *conn)
         .await
