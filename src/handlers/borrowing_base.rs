@@ -622,7 +622,34 @@ pub async fn open_line(
 
 // ── The live held amount ─────────────────────────────────────────────────
 
-/// Read the live held amount on a line's funding account from the ledger.
+/// The line's denomination and the account the certificate's `held` is read
+/// from: the REPAYMENT account, the customer's own, which is the account the
+/// authorization switch names when it places a hold.
+///
+/// It is deliberately not the line's settlement account. After the line's
+/// accounts were split, `credit_lines.account_id` became the bank's internal
+/// line-of-credit account, one per environment and currency, shared by every
+/// line - so its hold figure would be the same for every customer, and a
+/// customer's pending authorizations would stop consuming their own limit.
+/// One customer's hold reduces that customer's limit and nobody else's.
+///
+/// The caller owns the transaction and tenant context.
+pub async fn held_account_for_line(
+    conn: &mut sqlx::PgConnection,
+    env_id: Uuid,
+    line_id: Uuid,
+) -> Result<Option<(String, Uuid)>, (StatusCode, String)> {
+    sqlx::query_as(
+        "SELECT denomination, repayment_account_id FROM credit_lines WHERE id = $1 AND env_id = $2",
+    )
+    .bind(line_id)
+    .bind(env_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(err_db)
+}
+
+/// Read the live held amount on an account from the ledger.
 ///
 /// The certificate's `held` is the ledger's figure, not yesterday's: a
 /// hold that expired or was released must free the limit on the next
@@ -1371,16 +1398,11 @@ pub(crate) async fn issue_certificate(
     env_id: Uuid,
     id: Uuid,
 ) -> Result<CertificateResponse, (StatusCode, String)> {
-    // The line must exist and be open.
-    let line: Option<(String, Uuid)> = sqlx::query_as(
-        "SELECT denomination, account_id FROM credit_lines WHERE id = $1 AND env_id = $2",
-    )
-    .bind(id)
-    .bind(env_id)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(err_db)?;
-    let Some((denomination, account_id)) = line else {
+    // The line must exist and be open. The repayment account is the
+    // customer's own: it is where the authorization switch places the hold
+    // that the certificate's `held` reads.
+    let Some((denomination, repayment_account)) = held_account_for_line(conn, env_id, id).await?
+    else {
         return Err((StatusCode::NOT_FOUND, format!("line {id} not found")));
     };
 
@@ -1441,10 +1463,14 @@ pub(crate) async fn issue_certificate(
 
     // Held and drawn are LIVE figures, never yesterday's carried forward
     // (DESIGN.md "Held and drawn are live"). `held` is what the ledger
-    // reports on the line's funding account right now, so an expired or
+    // reports on the account the authorization switch holds against - the
+    // line's repayment account, the customer's own - so an expired or
     // released hold frees the limit on the next recompute with no one
-    // editing a number. The read fails closed: an unreachable ledger refuses
-    // the recompute rather than letting a stale figure stand in.
+    // editing a number. It is never read from the line's settlement
+    // account: that account is the bank's and is shared by every line, so
+    // its hold figure says nothing about one customer. The read fails
+    // closed: an unreachable ledger refuses the recompute rather than
+    // letting a stale figure stand in.
     //
     // `drawn` is the sum of the line's POSTED draws LESS what has been repaid
     // against them, not its approved decisions. A decision is drawn for what
@@ -1454,7 +1480,7 @@ pub(crate) async fn issue_certificate(
     // not consume the limit. A repayment is subtracted only once ITS posting
     // is recorded too, so a repayment the ledger refused restores nothing
     // (DESIGN.md invariant 13): the money has to have come back.
-    let held = live_held(state, env_id, account_id, &denomination).await?;
+    let held = live_held(state, env_id, repayment_account, &denomination).await?;
     let drawn: Decimal = sqlx::query_scalar(
         r#"SELECT COALESCE(SUM(d.drawn_amount), 0)
              FROM credit_decisions d

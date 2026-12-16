@@ -21,7 +21,9 @@
 //! green - but `scripts/test-db.sh` always supplies one, so CI never gets a
 //! silent pass. Run them with `make test-db`.
 
-use bank8_lending_server::handlers::borrowing_base::certificate_already_issued;
+use bank8_lending_server::handlers::borrowing_base::{
+    certificate_already_issued, held_account_for_line,
+};
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -1193,6 +1195,52 @@ async fn the_nightly_certificate_skips_a_line_that_already_has_todays() {
                     .await
                     .expect("probe next day"),
                 "tomorrow's certificate is still due"
+            );
+        })
+    })
+    .await;
+}
+
+/// The certificate's `held` is read from the customer's repayment account,
+/// which is where the authorization switch places the hold. It must never be
+/// read from the line's settlement account: that account is the bank's and is
+/// shared by every line, so a hold on it would be the same figure for every
+/// customer and one customer's pending purchase would not consume their own
+/// limit.
+#[sqlx::test]
+async fn the_held_figure_is_read_from_the_repayment_account() {
+    let Some(pool) = pool().await else { return };
+    let env = Uuid::new_v4();
+
+    with_tenant(&pool, env, |conn| {
+        Box::pin(async move {
+            let settlement_account = Uuid::new_v4();
+            let repayment_account = Uuid::new_v4();
+            let line = sqlx::query_scalar::<_, Uuid>(
+                r#"INSERT INTO credit_lines (env_id, customer_id, account_id, repayment_account_id, denomination)
+                   VALUES ($1, $2, $3, $4, 'CAD') RETURNING id"#,
+            )
+            .bind(env)
+            .bind(Uuid::new_v4())
+            .bind(settlement_account)
+            .bind(repayment_account)
+            .fetch_one(&mut *conn)
+            .await
+            .expect("open line");
+
+            let (denomination, held_account) =
+                held_account_for_line(&mut *conn, env, line)
+                    .await
+                    .expect("resolve held account")
+                    .expect("line exists");
+            assert_eq!(denomination, "CAD");
+            assert_eq!(
+                held_account, repayment_account,
+                "held is read from the customer's repayment account"
+            );
+            assert_ne!(
+                held_account, settlement_account,
+                "held is never read from the shared settlement account"
             );
         })
     })

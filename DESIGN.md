@@ -324,10 +324,14 @@ Rules the capture enforces (each is a test):
 used to copy yesterday's `drawn` and `held` into today's, so a hold that
 expired or a draw that settled could not change the available figure
 until someone corrected it. The recompute now reads both from the
-ledger: `held` is the sum of the active holds on the line's funding
-account, and `drawn` is the line's posted draws. A stale reading is not
-carried: when the ledger cannot be asked, the recompute refuses rather
-than guessing.
+ledger: `held` is the sum of the active holds on the account the hold
+reserves against - the line's REPAYMENT account, the customer's own
+account, which is the account the authorization switch names when it
+places the hold - and `drawn` is the line's posted draws. `held` is not
+read from the line's settlement account: that account is the bank's and
+is shared by every line, so its hold figure says nothing about one
+customer. A stale reading is not carried: when the ledger cannot be
+asked, the recompute refuses rather than guessing.
 
 **The certificate is issued on a schedule, after the payback sweep.**
 A certificate used to be issued only when a recompute was asked for,
@@ -497,8 +501,15 @@ Schedule generation is pure computation and can run concurrently.
 11. **Held and drawn are the ledger's, not yesterday's.** The
     certificate's `held` and `drawn` come from the live ledger on every
     recompute; an unreachable ledger refuses the recompute.
-12. **A line has one funding account.** It is bound when the line opens
-    and every hold, draw and release on the line names that account.
+12. **A hold reserves against the line's repayment account, a draw posts
+    from its settlement account.** The two accounts are never the same.
+    The authorization switch places its hold on the customer's account -
+    the line's repayment account - so the certificate's `held` is that
+    account's live held figure: what is pending on one customer's card
+    reduces that customer's limit and no one else's. A draw posts from
+    the bank's settlement account to the acquirer's. The settlement
+    account is shared by every line and its hold figure says nothing
+    about one customer, so `held` is never read from it.
 13. **A repayment is a posting, never a number edited by hand.** The
     sweep repays a line by posting money through the ledger's public API
     (a `WITHDRAWAL` from the source into the line's funding account) and
