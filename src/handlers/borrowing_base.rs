@@ -55,6 +55,10 @@ pub struct CertificateResponse {
     pub id: Uuid,
     pub line_id: Uuid,
     pub as_of: chrono::NaiveDate,
+    /// The day the next certificate is due. Derived from `as_of`, never
+    /// stored: the nightly schedule issues one per line per day, so the
+    /// next is the following day.
+    pub next_as_of: chrono::NaiveDate,
     pub credit_limit: Decimal,
     pub drawn: Decimal,
     pub held: Decimal,
@@ -1236,10 +1240,15 @@ pub(crate) async fn live_account(
 // ── Certificates ─────────────────────────────────────────────────────────
 
 fn row_to_certificate(r: &sqlx::postgres::PgRow) -> CertificateResponse {
+    let as_of: chrono::NaiveDate = r.get("as_of");
     CertificateResponse {
         id: r.get("id"),
         line_id: r.get("line_id"),
-        as_of: r.get("as_of"),
+        as_of,
+        // The nightly schedule issues one certificate per line per day, so
+        // the next is due the following day. Derived, never stored: a second
+        // date column would be a second truth.
+        next_as_of: as_of + chrono::Duration::days(1),
         credit_limit: r.get("credit_limit"),
         drawn: r.get("drawn"),
         held: r.get("held"),
@@ -1342,14 +1351,33 @@ pub async fn recompute_certificate(
     // presents a service token, names any line. Another customer's is not
     // found.
     owned_line(&mut tx, &a, id, env_id).await?;
+    let certificate = issue_certificate(&state, &mut tx, env_id, id).await?;
+    tx.commit().await.map_err(err_db)?;
+    Ok(Json(certificate))
+}
 
+/// Issue today's certificate for one line.
+///
+/// Shared by the on-demand recompute and the nightly certificate schedule,
+/// so the certificate a customer sees is computed by exactly one function.
+/// The caller owns the transaction and the tenant context; this never
+/// commits.
+///
+/// Idempotent per (line, day): a certificate already issued that day is
+/// returned unchanged and no second `certificate:issued` event is emitted.
+pub(crate) async fn issue_certificate(
+    state: &AppState,
+    conn: &mut sqlx::PgConnection,
+    env_id: Uuid,
+    id: Uuid,
+) -> Result<CertificateResponse, (StatusCode, String)> {
     // The line must exist and be open.
     let line: Option<(String, Uuid)> = sqlx::query_as(
         "SELECT denomination, account_id FROM credit_lines WHERE id = $1 AND env_id = $2",
     )
     .bind(id)
     .bind(env_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *conn)
     .await
     .map_err(err_db)?;
     let Some((denomination, account_id)) = line else {
@@ -1362,7 +1390,7 @@ pub async fn recompute_certificate(
         "SELECT id, parameters FROM credit_ltv_policies WHERE env_id = $1 AND status = 'active' LIMIT 1",
     )
     .bind(env_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *conn)
     .await
     .map_err(err_db)?;
     let Some(policy_row) = policy_row else {
@@ -1393,7 +1421,7 @@ pub async fn recompute_certificate(
     )
     .bind(env_id)
     .bind(id)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut *conn)
     .await
     .map_err(err_db)?;
     let stale_cutoff = chrono::Utc::now() - chrono::Duration::hours(policy.stale_after_hours);
@@ -1426,7 +1454,7 @@ pub async fn recompute_certificate(
     // not consume the limit. A repayment is subtracted only once ITS posting
     // is recorded too, so a repayment the ledger refused restores nothing
     // (DESIGN.md invariant 13): the money has to have come back.
-    let held = live_held(&state, env_id, account_id, &denomination).await?;
+    let held = live_held(state, env_id, account_id, &denomination).await?;
     let drawn: Decimal = sqlx::query_scalar(
         r#"SELECT COALESCE(SUM(d.drawn_amount), 0)
              FROM credit_decisions d
@@ -1434,7 +1462,7 @@ pub async fn recompute_certificate(
     )
     .bind(id)
     .bind(env_id)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *conn)
     .await
     .map_err(err_db)?;
     let repaid: Decimal = sqlx::query_scalar(
@@ -1445,7 +1473,7 @@ pub async fn recompute_certificate(
     )
     .bind(id)
     .bind(env_id)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *conn)
     .await
     .map_err(err_db)?;
     // A draw can never be repaid past what was drawn, so the figure is never
@@ -1473,7 +1501,7 @@ pub async fn recompute_certificate(
     .bind(computed.available)
     .bind(serde_json::to_value(&computed.rows).unwrap_or_default())
     .bind(policy_id)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *conn)
     .await;
     let row = match row {
         Ok(r) => r,
@@ -1488,17 +1516,16 @@ pub async fn recompute_certificate(
             .bind(id)
             .bind(env_id)
             .bind(today)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut *conn)
             .await
             .map_err(err_db)?;
-            tx.commit().await.map_err(err_db)?;
-            return Ok(Json(row_to_certificate(&existing)));
+            return Ok(row_to_certificate(&existing));
         }
         Err(e) => return Err(err_db(e)),
     };
 
     sentin8::bus::outbox::insert_outbox_row(
-        &mut *tx,
+        &mut *conn,
         env_id,
         "credit",
         "bank8:lending:credit:certificate:issued",
@@ -1517,8 +1544,7 @@ pub async fn recompute_certificate(
             format!("outbox insert failed: {e}"),
         )
     })?;
-    tx.commit().await.map_err(err_db)?;
-    Ok(Json(row_to_certificate(&row)))
+    Ok(row_to_certificate(&row))
 }
 
 // ── Authorisations ────────────────────────────────────────────────────────
@@ -2545,6 +2571,123 @@ const RUN_FAILED: &str = "failed";
 /// The schedule type this service answers: the nightly payback sweep.
 pub const SWEEP_NIGHTLY_PAYBACK: &str = "nightly_payback_sweep";
 
+/// The schedule type that issues today's certificate for every active line.
+pub const SWEEP_NIGHTLY_CERTIFICATE: &str = "nightly_certificate";
+
+/// One line's certificate as the nightly run reported it.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct CertificateRunResult {
+    pub line_id: Uuid,
+    /// `issued`, `skipped` (already issued that day) or `failed`.
+    pub status: String,
+    /// Why the run issued, skipped or failed, in a sentence a customer can
+    /// read. A failure carries no certificate.
+    pub detail: String,
+}
+
+/// Has today's certificate already been issued for this line?
+///
+/// The nightly certificate schedule asks this before computing anything: a
+/// re-fire of the schedule finds today's certificate and issues nothing, so
+/// the day's limit is never recomputed and no second `certificate:issued`
+/// event is emitted. The caller owns the transaction and tenant context.
+pub async fn certificate_already_issued(
+    conn: &mut sqlx::PgConnection,
+    env_id: Uuid,
+    line_id: Uuid,
+    today: chrono::NaiveDate,
+) -> Result<bool, (StatusCode, String)> {
+    sqlx::query_scalar::<_, bool>(
+        r#"SELECT EXISTS (
+               SELECT 1 FROM borrowing_base_certificates
+                WHERE line_id = $1 AND env_id = $2 AND as_of = $3
+           )"#,
+    )
+    .bind(line_id)
+    .bind(env_id)
+    .bind(today)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(err_db)
+}
+
+/// Issue today's certificate for every active line in an environment.
+///
+/// The nightly complement to the payback sweep: the sweep moves money, this
+/// issues the limit a decision enforces. Idempotent per (line, day) through
+/// the certificate table's own unique key, so a re-fired schedule issues
+/// nothing twice and a certificate already issued today is left as it is.
+/// One line's failure never stops the others: a line whose ledger read
+/// fails is reported failed and gets no certificate rather than one built
+/// on a guess.
+pub async fn run_nightly_certificate_sweep(
+    state: &AppState,
+    env_id: Uuid,
+) -> Result<Vec<CertificateRunResult>, (StatusCode, String)> {
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut conn, env_id).await;
+    let lines: Vec<Uuid> = sqlx::query_scalar(
+        r#"SELECT id FROM credit_lines
+            WHERE env_id = $1 AND status = 'active'
+            ORDER BY created_at"#,
+    )
+    .bind(env_id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(err_db)?;
+    conn.commit().await.map_err(err_db)?;
+
+    let today = chrono::Utc::now().date_naive();
+    let mut results = Vec::with_capacity(lines.len());
+    for line_id in lines {
+        // Is today's certificate already there? A re-fired schedule finds it
+        // and issues nothing, so the day's limit is never recomputed twice
+        // and a second `certificate:issued` event is never emitted.
+        let already: bool = {
+            let mut tx = state.pool.begin().await.map_err(err_db)?;
+            set_tenant_context(&mut tx, env_id).await;
+            let found = certificate_already_issued(&mut tx, env_id, line_id, today).await?;
+            tx.commit().await.map_err(err_db)?;
+            found
+        };
+        if already {
+            results.push(CertificateRunResult {
+                line_id,
+                status: RUN_SKIPPED.to_string(),
+                detail: "today's certificate is already issued".to_string(),
+            });
+            continue;
+        }
+
+        let issued: Result<CertificateResponse, (StatusCode, String)> = async {
+            let mut tx = state.pool.begin().await.map_err(err_db)?;
+            set_tenant_context(&mut tx, env_id).await;
+            // The service token names any line: no customer ownership guard
+            // applies to a scheduled run.
+            let certificate = issue_certificate(state, &mut tx, env_id, line_id).await?;
+            tx.commit().await.map_err(err_db)?;
+            Ok(certificate)
+        }
+        .await;
+        match issued {
+            Ok(_) => results.push(CertificateRunResult {
+                line_id,
+                status: RUN_COMPLETED.to_string(),
+                detail: "today's certificate issued".to_string(),
+            }),
+            // The line vanished between the scan and the issue, or a ledger
+            // read failed: reported per line, never thrown, so the rest of
+            // the book still gets its certificate.
+            Err((_, reason)) => results.push(CertificateRunResult {
+                line_id,
+                status: RUN_FAILED.to_string(),
+                detail: reason,
+            }),
+        }
+    }
+    Ok(results)
+}
+
 /// How old a rate may be and still choose a repayment. A rate is confirmed
 /// when the product's rate changes, so a product whose rate is left alone
 /// for a long time is still a true rate; this window is deliberately wide,
@@ -2935,6 +3078,10 @@ pub async fn internal_schedule_run(
     let result = match schedule_type {
         SWEEP_NIGHTLY_PAYBACK => {
             serde_json::to_value(run_nightly_payback_sweep(&state, env_id).await?)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        }
+        SWEEP_NIGHTLY_CERTIFICATE => {
+            serde_json::to_value(run_nightly_certificate_sweep(&state, env_id).await?)
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         }
         other => {

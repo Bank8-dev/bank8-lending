@@ -3005,6 +3005,7 @@
           "id",
           "line_id",
           "as_of",
+          "next_as_of",
           "credit_limit",
           "drawn",
           "held",
@@ -3035,6 +3036,11 @@
           "line_id": {
             "type": "string",
             "format": "uuid"
+          },
+          "next_as_of": {
+            "type": "string",
+            "format": "date",
+            "description": "The day the next certificate is due. Derived from `as_of`, never\nstored: the nightly schedule issues one per line per day, so the\nnext is the following day."
           },
           "rows": {
             "description": "[{key, label, amount}] ordered, ending at `available`."

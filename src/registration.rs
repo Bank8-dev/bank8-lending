@@ -388,6 +388,32 @@ const POLICIES: &[PolicySetDecl] = &[PolicySetDecl {
 /// Default ReBAC relation tuples - none declared by this service today.
 const RELATIONS: &[RelationDecl] = &[];
 
+/// The schedules this service answers, in the order the day runs them.
+///
+/// The payback sweep first: it moves money and restores availability. The
+/// certificate second: it issues the limit a decision enforces, and it must
+/// carry what the sweep recorded. A certificate issued before the sweep
+/// would show the pre-repayment drawn figure for the rest of the day. Both
+/// runs are idempotent per (line, day), so a re-fire does nothing twice.
+/// `internalPath` is the PREFIX cron appends its run route to, and the
+/// handler dispatches on the schedule type.
+pub const SCHEDULES: &[ScheduleDecl] = &[
+    ScheduleDecl {
+        schedule_type: "nightly_payback_sweep",
+        cron_expression: "15 3 * * *",
+        timezone: "UTC",
+        target_config: r#"{"internalPath": "/v1/internal"}"#,
+        max_retries: 3,
+    },
+    ScheduleDecl {
+        schedule_type: "nightly_certificate",
+        cron_expression: "30 3 * * *",
+        timezone: "UTC",
+        target_config: r#"{"internalPath": "/v1/internal"}"#,
+        max_retries: 3,
+    },
+];
+
 const SQL_1_INIT: &str = include_str!("../sql/init.sql");
 
 const AUDIT_FINDINGS: &[AuditFinding] = &[AuditFinding {
@@ -425,19 +451,7 @@ pub fn print(section: Option<String>) -> anyhow::Result<()> {
         policies: POLICIES,
         relations: RELATIONS,
         event_triggers: &[],
-        // The nightly payback sweep (DESIGN.md "The sweep chooses by yield").
-        // It takes from each line's repayment account what has arrived,
-        // within the customer's cap, and posts it into the line. The run is
-        // idempotent per line per day, so a re-fired schedule takes nothing
-        // twice. The internal path is the PREFIX the cron appends its run
-        // route to, and the handler dispatches on the schedule type.
-        schedules: &[ScheduleDecl {
-            schedule_type: "nightly_payback_sweep",
-            cron_expression: "15 3 * * *",
-            timezone: "UTC",
-            target_config: r#"{"internalPath": "/v1/internal"}"#,
-            max_retries: 3,
-        }],
+        schedules: SCHEDULES,
         admin_ui: Some(AdminUi {
             label: "Lending",
             icon: "0xe8a5",

@@ -62,3 +62,32 @@ const HANDLER_ACTIONS: &[&str] = &[
 fn the_service_satisfies_the_platform_policy_contract() {
     bank8_policy_harness::assert_policy_contract(SERVICE, SCOPE_MIRROR_POLICIES, HANDLER_ACTIONS);
 }
+
+/// The nightly certificate is declared, and it runs AFTER the payback sweep:
+/// the limit a decision enforces must carry the repayment the sweep recorded.
+#[test]
+fn the_nightly_certificate_is_declared_after_the_payback_sweep() {
+    let schedules = bank8_lending_server::registration::SCHEDULES;
+    let sweep = schedules
+        .iter()
+        .position(|s| s.schedule_type == "nightly_payback_sweep")
+        .expect("the payback sweep is declared");
+    let certificate = schedules
+        .iter()
+        .position(|s| s.schedule_type == "nightly_certificate")
+        .expect("the nightly certificate is declared");
+    assert!(
+        certificate > sweep,
+        "the certificate runs after the sweep, not before it"
+    );
+    // Both name the path prefix the cron appends its run route to, and the
+    // type the internal run handler already dispatches on.
+    for s in schedules {
+        assert_eq!(
+            s.target_config, r#"{"internalPath": "/v1/internal"}"#,
+            "{} declares the run-route prefix",
+            s.schedule_type
+        );
+        assert!(s.cron_expression.split_whitespace().count() == 5);
+    }
+}

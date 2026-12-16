@@ -21,6 +21,7 @@
 //! green - but `scripts/test-db.sh` always supplies one, so CI never gets a
 //! silent pass. Run them with `make test-db`.
 
+use bank8_lending_server::handlers::borrowing_base::certificate_already_issued;
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -1124,6 +1125,75 @@ async fn certificate_recompute_absorbs_into_the_same_day() {
             .expect("count certificates");
             assert_eq!(count, 1, "recompute absorbs into the same (line, as_of)");
             assert_eq!(limit, ten_k, "the first issue is immutable");
+        })
+    })
+    .await;
+}
+
+/// The nightly certificate asks whether today's certificate already exists
+/// before it computes anything: a re-fired schedule must skip the line and
+/// leave the day's certificate exactly as issued.
+#[sqlx::test]
+async fn the_nightly_certificate_skips_a_line_that_already_has_todays() {
+    let Some(pool) = pool().await else { return };
+    let env = Uuid::new_v4();
+
+    with_tenant(&pool, env, |conn| {
+        Box::pin(async move {
+            let line = sqlx::query_scalar::<_, Uuid>(
+                r#"INSERT INTO credit_lines (env_id, customer_id, account_id, repayment_account_id, denomination)
+                   VALUES ($1, $2, $3, $4, 'USD') RETURNING id"#,
+            )
+            .bind(env)
+            .bind(Uuid::new_v4())
+            .bind(Uuid::new_v4())
+            .bind(Uuid::new_v4())
+            .fetch_one(&mut *conn)
+            .await
+            .expect("open line");
+
+            let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
+            assert!(
+                !certificate_already_issued(&mut *conn, env, line, today)
+                    .await
+                    .expect("probe before issue"),
+                "a line with no certificate today is issued one"
+            );
+
+            let ten_k = rust_decimal::Decimal::from(10_000i64);
+            let zero = rust_decimal::Decimal::ZERO;
+            sqlx::query(
+                r#"INSERT INTO borrowing_base_certificates
+                     (env_id, line_id, as_of, credit_limit, drawn, held,
+                      available, rows, policy_id)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL)"#,
+            )
+            .bind(env)
+            .bind(line)
+            .bind(today)
+            .bind(ten_k)
+            .bind(zero)
+            .bind(zero)
+            .bind(ten_k)
+            .bind(serde_json::json!([]))
+            .execute(&mut *conn)
+            .await
+            .expect("issue today's certificate");
+
+            assert!(
+                certificate_already_issued(&mut *conn, env, line, today)
+                    .await
+                    .expect("probe after issue"),
+                "once today's certificate exists the night run skips the line"
+            );
+            // A different day is still due: the check is per (line, day).
+            let tomorrow = chrono::NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+            assert!(
+                !certificate_already_issued(&mut *conn, env, line, tomorrow)
+                    .await
+                    .expect("probe next day"),
+                "tomorrow's certificate is still due"
+            );
         })
     })
     .await;

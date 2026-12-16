@@ -206,6 +206,7 @@ fn a_certificate_encodes_every_amount_as_a_string() {
         id: Uuid::nil(),
         line_id: Uuid::nil(),
         as_of: chrono::NaiveDate::from_ymd_opt(2026, 12, 4).expect("date"),
+        next_as_of: chrono::NaiveDate::from_ymd_opt(2026, 12, 5).expect("date"),
         credit_limit: dec("12345.67"),
         drawn: dec("1000.01"),
         held: dec("500.50"),
@@ -225,6 +226,9 @@ fn a_certificate_encodes_every_amount_as_a_string() {
     assert_eq!(json["available"], "10845.16");
     // The date is an ISO date, not a timestamp: a certificate is per-day.
     assert_eq!(json["as_of"], "2026-12-04");
+    // The next certificate is due the following day: derived from as_of,
+    // never stored, so the first screen can say when the limit is next due.
+    assert_eq!(json["next_as_of"], "2026-12-05");
 }
 
 #[test]
@@ -234,6 +238,7 @@ fn a_certificate_keeps_trailing_precision_as_a_string() {
     let cert = CertificateResponse {
         id: Uuid::nil(),
         line_id: Uuid::nil(),
+        next_as_of: chrono::NaiveDate::from_ymd_opt(2026, 12, 5).expect("date"),
         as_of: chrono::NaiveDate::from_ymd_opt(2026, 12, 4).expect("date"),
         credit_limit: dec("0.10"),
         drawn: Decimal::ZERO,

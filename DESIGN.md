@@ -329,6 +329,25 @@ account, and `drawn` is the line's posted draws. A stale reading is not
 carried: when the ledger cannot be asked, the recompute refuses rather
 than guessing.
 
+**The certificate is issued on a schedule, after the payback sweep.**
+A certificate used to be issued only when a recompute was asked for,
+so a line's limit stayed at the day it was last requested and a JIT
+decision had nothing to enforce. A declared daily schedule now issues
+each active line's certificate once a day. The run is idempotent per
+(line, day): the certificate table's `UNIQUE (line_id, as_of)` absorbs a
+re-fire, and a certificate already issued that day is never replaced,
+so the day's limit is immutable after issue exactly as a recompute
+leaves it. One line's failure never fails the run - the run reports
+each line, and a line whose ledger read fails is reported failed rather
+than given a certificate built on a guess.
+
+The schedule fires after the nightly payback sweep, never before it:
+a repayment the sweep recorded restores availability, and a certificate
+issued first would carry the pre-repayment drawn figure for the rest of
+the day. A certificate reports when the next one is due (`next_as_of`,
+the day after its `as_of`), derived and not stored, so the first screen
+can say when the limit will next be recalculated.
+
 **Money precision:** all amounts are `NUMERIC(28,10)`. Rounding is
 applied per period at generation time and the residual is absorbed by
 the final period, so the schedule closes exactly.
@@ -352,9 +371,9 @@ amortizes once and the availability stays consumed.
 | Lifecycle | `POST /v1/loans/{id}/restructure`, `POST /v1/loans/{id}/write-off`, `POST /v1/loans/{id}/charge-off`, `POST /v1/loans/{id}/reduce-commitment` | `bank8:lending:loans:write` | `loan:{restructured,written_off,commitmentreduced}` |
 | Collections | `GET /v1/collections/queue`, `POST /v1/loans/{id}/delinquency/pause`, `POST …/resume` | `bank8:lending:collections:read` / `:write` | `loan:delinquent` |
 | Security | `GET/POST /v1/loans/{id}/collateral`, `POST /v1/loans/{id}/collateral/{cid}/refresh`, `POST /v1/loans/{id}/collateral/{cid}/lien`, `GET/POST /v1/loans/{id}/guarantors` | `bank8:lending:collateral:read` / `:write` | `collateral:{registered,refreshed,lienupdated}` |
-| Internal | `POST /v1/internal/steps/execute` (Flow proxy-back), `POST /v1/internal/schedules/run` (Cron proxy-back: accrual, due, delinquency) | Shield + M2M | `loan:accrued`, `loan:delinquent` |
+| Internal | `POST /v1/internal/steps/execute` (Flow proxy-back), `POST /v1/internal/schedules/run` (Cron proxy-back: accrual, due, delinquency, `nightly_payback_sweep`, `nightly_certificate`) | Shield + M2M | `loan:accrued`, `loan:delinquent`, `credit:sweep:*`, `credit:certificate:issued` |
 | Borrowing base: lines | `GET/POST /v1/credit-lines`, `GET /v1/credit-lines/{id}` | `bank8:lending:credit:lines:read` / `:write` | `credit:line:opened` |
-| Borrowing base: certificate | `GET /v1/credit-lines/{id}/certificate`, `POST …/{id}/recompute` | `bank8:lending:credit:certificates:read` / `:write` | `credit:certificate:issued` |
+| Borrowing base: certificate | `GET /v1/credit-lines/{id}/certificate`, `POST …/{id}/recompute`; a declared daily schedule issues every active line's certificate after the payback sweep | `bank8:lending:credit:certificates:read` / `:write` | `credit:certificate:issued` |
 | Borrowing base: decisions | `POST /v1/authorisations`, `POST /v1/authorisations/{id}/capture` | `bank8:lending:credit:decisions:write` | `credit:authorisation:{approved,declined}`, `credit:draw:posted` |
 | Borrowing base: sweeps | `GET /v1/credit-lines/{id}/sweeps`, `PUT …/{id}/sweeps/{source}`, `GET …/{id}/repayment-status` (latest customer-safe outcome) | `bank8:lending:credit:sweeps:read` / `:write` | `credit:sweep:{completed,skipped}` |
 | Borrowing base: draws | `GET /v1/draws` | `bank8:lending:credit:draws:read` | `credit:draw:posted` |
@@ -526,6 +545,15 @@ Schedule generation is pure computation and can run concurrently.
   posting id, or either backend account id. A failed local record
   after the ledger accepted a posting is shown as needing review, not
   as a claim that no money moved.
+20. **The day's certificate is issued for every active line, once.** A
+    declared daily schedule issues each active line's certificate after
+    the nightly payback sweep, and a re-fire of that schedule issues
+    nothing: the certificate already issued for that (line, day) stands
+    unchanged. A line whose ledger read fails is reported failed and
+    gets no certificate rather than one computed from a guess, and one
+    line's failure never stops the others. The certificate reports the
+    date the next one is due, so a screen can say when the limit will
+    next be recalculated.
 
 - **Contracts crate** - shared loan/schedule/allocation shapes for the
   SDK facade.
