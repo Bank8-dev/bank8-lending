@@ -470,7 +470,14 @@ so a repayment is always explainable after the fact.
 
 ## 5. Cross-Cutting Concerns
 
-- **Auth**: platform token pipeline; Shield is the only gate.
+- **Auth**: platform token pipeline; Shield is the only gate. A bearer
+  JWT always wins; when no Authorization header is present the caller is
+  the platform-workload certificate resolved from the TLS-injected
+  `X-Sentin8-Client-Cert-*` headers (`auth::verify`), because the
+  authorization switch presents a workload certificate and no token on
+  the decision, hold and capture routes. A service caller
+  (`token_tp = m2m`) is not bound to one customer: `caller_customer`
+  answers `None` for it and `owned_line` admits any line in the tenant.
 - **Tenant + RLS**: `set_tenant_context` on the same connection as the
   query; explicit `WHERE env_id = $N`; every table `ENABLE` + `FORCE ROW
   LEVEL SECURITY`. Loan-level rows additionally carry holder scoping so a

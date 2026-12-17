@@ -48,6 +48,12 @@ pub struct AppState {
     pub membus: sentin8::membus::ServiceBus,
     /// Certificate-presenting Bus client - the env-init consumer's transport.
     pub bus_client: sentin8::bus::client::BusClient,
+    /// Boot-loaded certificate-workload map (auth DESIGN §4.3f): resolves the
+    /// caller's identity for token-free M2M calls from the TLS-injected
+    /// client-certificate headers. The authorization switch presents its
+    /// workload certificate to the decision and hold routes, so they need the
+    /// same fallback the ledger's posting routes carry.
+    pub workload_registry: sentin8::auth::workload_registry::WorkloadMap,
 }
 
 /// Set the transaction-local RLS tenant context on a connection. MUST be

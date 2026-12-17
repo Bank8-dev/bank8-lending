@@ -1795,7 +1795,7 @@ pub async fn decide(
     Json(req): Json<AuthorisationRequest>,
 ) -> Result<Json<AuthorisationResponse>, (StatusCode, String)> {
     let started = std::time::Instant::now();
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     let env_id = resolve_target_env(&a, &teq).await?;
     crate::policy::require(
         &state.policy,
@@ -1999,7 +1999,7 @@ pub async fn record_decision_hold(
     Query(teq): Query<TargetEnvQuery>,
     Json(req): Json<RecordHoldRequest>,
 ) -> Result<Json<AuthorisationResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -2128,7 +2128,7 @@ pub async fn capture_decision(
     Query(teq): Query<TargetEnvQuery>,
     Json(req): Json<CaptureDecisionRequest>,
 ) -> Result<Json<CaptureDecisionResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,

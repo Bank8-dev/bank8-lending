@@ -85,6 +85,24 @@ pub async fn build_state(core: sentin8::shell::ServiceCore) -> anyhow::Result<Ap
         },
         membus,
         bus_client,
+        // Certificate-workload map (auth DESIGN §4.3f): the authorization
+        // switch presents its workload certificate and no bearer, so the
+        // decision and hold routes need this map to resolve its identity
+        // (the same fallback the ledger's posting routes carry).
+        workload_registry: match sentin8::auth::workload_registry::WorkloadMap::boot_load(
+            "bank8:lending",
+        )
+        .await
+        {
+            Ok(map) => map,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "lending: workload registry map unavailable at boot - certificate-workload calls fail-closed until next boot"
+                );
+                sentin8::auth::workload_registry::WorkloadMap::boot_load_empty("bank8:lending")
+            }
+        },
     };
 
     // Env-init consumer. Spawned AFTER the state is built so a Bus outage can
