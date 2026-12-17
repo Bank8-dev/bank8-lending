@@ -463,7 +463,7 @@ CREATE TABLE IF NOT EXISTS lending.credit_collateral_links (
                     CHECK (source_kind IN ('securities', 'property', 'cash')),
     source_ref      TEXT NOT NULL,
     -- The registered charge (lien) behind a property link: the second
-    -- charge that secures an Equity line. A property reading backs a line
+    -- charge that secures a line. A property reading backs a line
     -- only while its charge is `registered`; `pending`, `released` and
     -- `not_applicable` contribute zero (DESIGN.md "The registered charge").
     -- The registry reference names the external registration record.

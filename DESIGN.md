@@ -246,8 +246,8 @@ not assumed to be zero - a property reading with no encumbrance supplied
 counts as unencumbered, which is the same posture as a value with no
 confidence band (the reading is what the feed said).
 
-**The registered charge.** A property reading backs an Equity line only
-while the second charge that secures it is registered. The charge lives on
+**The registered charge.** A property reading backs a secured line
+only while the second charge that secures it is registered. The charge lives on
 the property's collateral link: `lien_registration` is
 `not_applicable -> pending -> registered -> released` (forward-only; a
 `registered` or `released` charge requires `lien_registry_ref`, the

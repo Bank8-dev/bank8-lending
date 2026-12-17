@@ -155,7 +155,7 @@ pub struct OpenLineRequest {
 }
 
 /// Register, release or mark pending the charge (lien) on a property
-/// collateral link. A property reading backs an Equity line only while its
+/// collateral link. A property reading backs a line only while its
 /// charge is `registered`.
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CollateralChargeRequest {
@@ -3541,7 +3541,7 @@ pub async fn land_reading(
 /// `POST /v1/credit-lines/{id}/charge` - register or release the charge on
 /// a property collateral link.
 ///
-/// The second charge is what secures an Equity line. A property reading
+/// The second charge is what secures a property-backed line. A property reading
 /// contributes to the certificate only while the charge is `registered`; a
 /// `pending`, `released` or `not_applicable` charge contributes zero. The
 /// state machine is forward-only: `not_applicable -> pending -> registered
