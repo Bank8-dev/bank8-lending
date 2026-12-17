@@ -462,9 +462,24 @@ CREATE TABLE IF NOT EXISTS lending.credit_collateral_links (
     source_kind     TEXT NOT NULL
                     CHECK (source_kind IN ('securities', 'property', 'cash')),
     source_ref      TEXT NOT NULL,
+    -- The registered charge (lien) behind a property link: the second
+    -- charge that secures an Equity line. A property reading backs a line
+    -- only while its charge is `registered`; `pending`, `released` and
+    -- `not_applicable` contribute zero (DESIGN.md "The registered charge").
+    -- The registry reference names the external registration record.
+    lien_registration TEXT NOT NULL DEFAULT 'not_applicable'
+                      CHECK (lien_registration IN
+                             ('not_applicable', 'pending', 'registered', 'released')),
+    lien_registry_ref TEXT,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (line_id, source_kind, source_ref)
 );
+-- Schema evolution: an already-provisioned database gains the charge
+-- columns idempotently beside the CREATE above.
+ALTER TABLE lending.credit_collateral_links
+    ADD COLUMN IF NOT EXISTS lien_registration TEXT NOT NULL DEFAULT 'not_applicable';
+ALTER TABLE lending.credit_collateral_links
+    ADD COLUMN IF NOT EXISTS lien_registry_ref TEXT;
 
 -- Immutable feed readings: the recompute input, never overwritten. A new
 -- reading is new truth; the certificate names what it consumed.

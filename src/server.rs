@@ -206,6 +206,10 @@ pub fn routes(router: axum::Router<AppState>, state: AppState) -> axum::Router<A
             post(handlers::borrowing_base::land_reading),
         )
         .route(
+            "/v1/credit-lines/{id}/charge",
+            post(handlers::borrowing_base::register_property_charge),
+        )
+        .route(
             "/v1/ltv-policies/{name}",
             axum::routing::put(handlers::borrowing_base::upsert_policy),
         )

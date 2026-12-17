@@ -1209,6 +1209,57 @@
         ]
       }
     },
+    "/v1/credit-lines/{id}/charge": {
+      "post": {
+        "tags": [
+          "collateral"
+        ],
+        "summary": "`POST /v1/credit-lines/{id}/charge` - register or release the charge on\na property collateral link.",
+        "description": "The second charge is what secures an Equity line. A property reading\ncontributes to the certificate only while the charge is `registered`; a\n`pending`, `released` or `not_applicable` charge contributes zero. The\nstate machine is forward-only: `not_applicable -> pending -> registered\n-> released`.",
+        "operationId": "register_property_charge",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The credit line",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CollateralChargeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The charge state"
+          },
+          "404": {
+            "description": "No property link on this line"
+          },
+          "409": {
+            "description": "Illegal charge transition"
+          },
+          "422": {
+            "description": "Unknown state, or missing registry reference"
+          }
+        },
+        "security": [
+          {
+            "bank8:lending:credit:collateral:write": []
+          }
+        ]
+      }
+    },
     "/v1/credit-lines/{id}/readings": {
       "post": {
         "tags": [
@@ -3055,6 +3106,26 @@
           "line",
           "pie"
         ]
+      },
+      "CollateralChargeRequest": {
+        "type": "object",
+        "description": "Register, release or mark pending the charge (lien) on a property\ncollateral link. A property reading backs an Equity line only while its\ncharge is `registered`.",
+        "required": [
+          "lien_registration"
+        ],
+        "properties": {
+          "lien_registration": {
+            "type": "string",
+            "description": "`pending`, `registered` or `released`."
+          },
+          "lien_registry_ref": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The external registration record; required for `registered` and\n`released`."
+          }
+        }
       },
       "CollateralResponse": {
         "type": "object",

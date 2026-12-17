@@ -154,6 +154,19 @@ pub struct OpenLineRequest {
     pub card_id: Option<String>,
 }
 
+/// Register, release or mark pending the charge (lien) on a property
+/// collateral link. A property reading backs an Equity line only while its
+/// charge is `registered`.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CollateralChargeRequest {
+    /// `pending`, `registered` or `released`.
+    pub lien_registration: String,
+    /// The external registration record; required for `registered` and
+    /// `released`.
+    #[serde(default)]
+    pub lien_registry_ref: Option<String>,
+}
+
 /// Land a collateral reading (a feed or an audited manual re-valuation).
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct ValuationRequest {
@@ -1551,6 +1564,10 @@ pub(crate) async fn issue_certificate(
     // Today's readings: the latest per collateral link, with freshness
     // against the policy's stale window. The encumbrance rides the reading,
     // so a prior charge ages exactly like the value it is deducted from.
+    // A property link counts only while its charge is REGISTERED: a second
+    // charge that is pending, released, or never registered secures nothing,
+    // so a property reading contributes zero (DESIGN.md "The registered
+    // charge").
     let reading_rows = sqlx::query(
         r#"SELECT DISTINCT ON (l.id) l.source_kind, v.value,
                   COALESCE(v.confidence_low, v.value) AS effective_value,
@@ -1559,6 +1576,7 @@ pub(crate) async fn issue_certificate(
              FROM credit_collateral_links l
              JOIN credit_collateral_valuations v ON v.link_id = l.id
             WHERE l.env_id = $1 AND l.line_id = $2
+              AND (l.source_kind <> 'property' OR l.lien_registration = 'registered')
             ORDER BY l.id, v.observed_at DESC"#,
     )
     .bind(env_id)
@@ -3516,6 +3534,154 @@ pub async fn land_reading(
         "encumbrance": req.encumbrance.unwrap_or(Decimal::ZERO).to_string(),
         "observed_at": reading.get::<chrono::DateTime<chrono::Utc>, _>("observed_at").to_rfc3339(),
     })))
+}
+
+// ── The registered charge ──────────────────────────────────────────────────
+
+/// `POST /v1/credit-lines/{id}/charge` - register or release the charge on
+/// a property collateral link.
+///
+/// The second charge is what secures an Equity line. A property reading
+/// contributes to the certificate only while the charge is `registered`; a
+/// `pending`, `released` or `not_applicable` charge contributes zero. The
+/// state machine is forward-only: `not_applicable -> pending -> registered
+/// -> released`.
+#[utoipa::path(
+    post,
+    path = "/v1/credit-lines/{id}/charge",
+    params(("id" = Uuid, Path, description = "The credit line")),
+    request_body = CollateralChargeRequest,
+    responses(
+        (status = 200, description = "The charge state"),
+        (status = 404, description = "No property link on this line"),
+        (status = 409, description = "Illegal charge transition"),
+        (status = 422, description = "Unknown state, or missing registry reference"),
+    ),
+    security(("bank8:lending:credit:collateral:write" = [])),
+    tag = "collateral",
+)]
+pub async fn register_property_charge(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(teq): Query<TargetEnvQuery>,
+    Json(req): Json<CollateralChargeRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:lending:credit:collateral:write"),
+    )
+    .await?;
+    validate_charge(&req.lien_registration, req.lien_registry_ref.as_deref())?;
+    let env_id = resolve_target_env(&a, &teq).await?;
+    let mut tx = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut tx, env_id).await;
+    owned_line(&mut tx, &a, id, env_id).await?;
+    // The charge lives on a property link: find it, or answer not-found so a
+    // line that pledges only securities has nothing to charge.
+    let prior = sqlx::query(
+        r#"SELECT id, lien_registration FROM credit_collateral_links
+            WHERE env_id = $1 AND line_id = $2 AND source_kind = 'property'
+            ORDER BY created_at LIMIT 1 FOR UPDATE"#,
+    )
+    .bind(env_id)
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(err_db)?;
+    let Some(prior) = prior else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "this line pledges no property to charge".into(),
+        ));
+    };
+    let prior_state: String = prior.get("lien_registration");
+    if !charge_transition_legal(&prior_state, req.lien_registration.trim()) {
+        return Err((
+            StatusCode::CONFLICT,
+            format!(
+                "illegal charge transition: {} -> {}",
+                prior_state,
+                req.lien_registration.trim()
+            ),
+        ));
+    }
+    let link_id: Uuid = prior.get("id");
+    sqlx::query(
+        r#"UPDATE credit_collateral_links
+              SET lien_registration = $1, lien_registry_ref = $2
+            WHERE id = $3"#,
+    )
+    .bind(req.lien_registration.trim())
+    .bind(req.lien_registry_ref.as_deref().map(str::trim))
+    .bind(link_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(err_db)?;
+    sentin8::bus::outbox::insert_outbox_row(
+        &mut *tx,
+        env_id,
+        "credit",
+        "bank8:lending:credit:collateral:chargeregistered",
+        &serde_json::json!({
+            "line_id": id,
+            "link_id": link_id,
+            "previous_state": prior_state,
+            "new_state": req.lien_registration.trim(),
+        }),
+    )
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("outbox insert failed: {e}"),
+        )
+    })?;
+    tx.commit().await.map_err(err_db)?;
+    Ok(Json(serde_json::json!({
+        "line_id": id,
+        "link_id": link_id,
+        "previous_state": prior_state,
+        "lien_registration": req.lien_registration.trim(),
+        "lien_registry_ref": req.lien_registry_ref.as_deref().map(str::trim),
+    })))
+}
+
+/// Validate a charge body: a known state, and a registry reference when the
+/// state is `registered` or `released`.
+pub fn validate_charge(
+    state: &str,
+    registry_ref: Option<&str>,
+) -> Result<(), (StatusCode, String)> {
+    if !matches!(state.trim(), "pending" | "registered" | "released") {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("unknown lien_registration: {state}"),
+        ));
+    }
+    if matches!(state.trim(), "registered" | "released")
+        && registry_ref.map(str::trim).unwrap_or("").is_empty()
+    {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "registered and released charges require a registry reference".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The property charge's forward-only state machine: `not_applicable ->
+/// pending -> registered -> released`.
+pub fn charge_transition_legal(prior: &str, next: &str) -> bool {
+    matches!(
+        (prior.trim(), next.trim()),
+        ("not_applicable", "pending")
+            | ("pending", "registered")
+            | ("registered", "released")
+    )
 }
 
 // ── Policies ──────────────────────────────────────────────────────────────

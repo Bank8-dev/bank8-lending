@@ -213,7 +213,7 @@ lending contract):
 | Table | Purpose | RLS tier |
 |---|---|---|
 | `credit_lines` | One collateral-backed line per customer (`UNIQUE (env_id, customer_id)`), binding the card instrument, the denomination and the ledger account that funds it: holds on that account are the line's held amount, and a draw posts from it | holder + env |
-| `credit_collateral_links` | WHERE a line reads collateral: a position-scope or property reference (`UNIQUE (line_id, source_kind, source_ref)`); distinct from the per-loan `collateral` registry | holder + env |
+| `credit_collateral_links` | WHERE a line reads collateral: a position-scope or property reference (`UNIQUE (line_id, source_kind, source_ref)`); distinct from the per-loan `collateral` registry. A property link carries the registered charge: `lien_registration` (`not_applicable`/`pending`/`registered`/`released`) and `lien_registry_ref` | holder + env |
 | `credit_collateral_valuations` | Immutable feed readings; `confidence_low` carries the low end of a confidence interval when a feed provides one - underwriting never rides the point estimate | holder + env |
 | `credit_ltv_policies` | The authored LTV ladder as versioned data (`draft`/`active`/`deprecated`); the VALUES are the operator's product decision, never bank8 defaults | env |
 | `borrowing_base_certificates` | One per (line, day): the day's limit, immutable after issue (`UNIQUE (line_id, as_of)`) - intraday collateral swings never re-price a settled day | holder + env |
@@ -245,6 +245,18 @@ stale reading contributes nothing, and an unconfirmed mortgage balance is
 not assumed to be zero - a property reading with no encumbrance supplied
 counts as unencumbered, which is the same posture as a value with no
 confidence band (the reading is what the feed said).
+
+**The registered charge.** A property reading backs an Equity line only
+while the second charge that secures it is registered. The charge lives on
+the property's collateral link: `lien_registration` is
+`not_applicable -> pending -> registered -> released` (forward-only; a
+`registered` or `released` charge requires `lien_registry_ref`, the
+external registration record). The certificate query counts a property
+link only while `lien_registration = 'registered'`: a pending, released or
+never-registered charge contributes zero, the same posture as a stale
+reading. The charge is registered through
+`POST /v1/credit-lines/{id}/charge`; it is the property analogue of the
+per-loan `POST /v1/loans/{id}/collateral/{collateral_id}/lien` route.
 
 **The sweep chooses by yield.** Money moves by one rule in two
 directions: idle money sits where it earns the most, and a repayment is

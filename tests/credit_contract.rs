@@ -31,9 +31,9 @@ use bank8_lending_server::borrowing_base::{
     decide_authorization, ComputedCertificate, Decision, Tranche,
 };
 use bank8_lending_server::handlers::borrowing_base::{
-    decide_for, tranches_for, validate_encumbrance, validate_policy, validate_reading,
-    AuthorisationRequest, CertificateResponse, LtvEntryBody, LtvPolicyBody, OpenLineRequest,
-    SweepSettingUpdate, ValuationRequest, GRACE_TRANCHE,
+    charge_transition_legal, decide_for, tranches_for, validate_charge, validate_encumbrance,
+    validate_policy, validate_reading, AuthorisationRequest, CertificateResponse, LtvEntryBody,
+    LtvPolicyBody, OpenLineRequest, SweepSettingUpdate, ValuationRequest, GRACE_TRANCHE,
 };
 use rust_decimal::Decimal;
 use uuid::Uuid;
@@ -546,4 +546,46 @@ fn a_negative_encumbrance_is_refused() {
 fn an_unencumbered_or_zero_encumbrance_is_accepted() {
     validate_encumbrance(None).expect("no prior charge is legitimate");
     validate_encumbrance(Some(Decimal::ZERO)).expect("a cleared charge is legitimate");
+}
+
+#[test]
+fn a_registered_charge_requires_a_registry_reference() {
+    // A registered or released charge names the external registration
+    // record: without it the lender cannot show the lien exists.
+    let (status, msg) = validate_charge("registered", None).expect_err("must refuse");
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(msg.contains("registry reference"), "got: {msg}");
+    let (status, _) = validate_charge("released", Some("  ")).expect_err("blank is not a ref");
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    // With a reference, and for the states that carry none, it is valid.
+    validate_charge("registered", Some("REG-1")).expect("a registered charge is legitimate");
+    validate_charge("pending", None).expect("a pending charge needs no reference");
+    validate_charge("released", Some("REG-1")).expect("a released charge is legitimate");
+}
+
+#[test]
+fn an_unknown_charge_state_is_refused() {
+    for bad in ["", "active", "lien", "not_applicable"] {
+        let (status, _) = validate_charge(bad, Some("REG-1")).expect_err("unknown state");
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad:?}");
+    }
+}
+
+#[test]
+fn the_charge_state_machine_is_forward_only() {
+    assert!(charge_transition_legal("not_applicable", "pending"));
+    assert!(charge_transition_legal("pending", "registered"));
+    assert!(charge_transition_legal("registered", "released"));
+    // Backwards, repeating a state, or skipping a step is illegal.
+    for (a, b) in [
+        ("pending", "not_applicable"),
+        ("registered", "pending"),
+        ("released", "registered"),
+        ("pending", "pending"),
+        ("not_applicable", "registered"),
+        ("not_applicable", "released"),
+        ("registered", "registered"),
+    ] {
+        assert!(!charge_transition_legal(a, b), "{a} -> {b} must be illegal");
+    }
 }
