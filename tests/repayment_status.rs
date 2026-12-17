@@ -51,3 +51,14 @@ fn an_unrecognized_run_status_needs_review() {
         RepaymentStatusOutcome::NeedsReview
     );
 }
+
+/// A run that was claimed and never closed (the process died, the outcome
+/// could not be recorded) must read as needing review, never as a night that
+/// took nothing: the customer is entitled to trust "nothing taken".
+#[test]
+fn a_run_still_running_needs_review() {
+    assert_eq!(
+        repayment_status_outcome(Some("running"), Decimal::ZERO),
+        RepaymentStatusOutcome::NeedsReview
+    );
+}

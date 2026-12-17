@@ -220,7 +220,7 @@ lending contract):
 | `credit_decisions` | Every JIT decision with its certificate provenance, outcome, tranche and latency (`UNIQUE (line_id, external_ref)` for callback idempotency) | holder + env |
 | `credit_line_adjustments` | Band transitions (`warning`/`restriction`/`margin_call`/`freeze`/`lifted`) as history, never mutable current-state | env |
 | `credit_sweep_settings` | Which places may repay a line (copied from the catalog on open, each as the catalog declares it); WHICH one pays is chosen by rate, not by a fixed order - see "The sweep chooses by yield" | holder + env |
-| `credit_sweep_runs` | One sweep execution per (line, day), idempotent | env |
+| `credit_sweep_runs` | One sweep execution per (line, day), idempotent; claimed `running` at zero and closed with the outcome and the amount that moved | env |
 
 **Capture and the draw.** An approved decision reserves; it does not
 move money. When the acquirer settles the purchase, the authorization
@@ -257,8 +257,9 @@ parked in one is a separate, later question.
 
 What the sweep does, in order:
 
-1. Claim the day's run for the line, before any money moves; a second fire
-   the same day reads that run and does nothing.
+1. Claim the day's run for the line, before any money moves: the row is
+   inserted at zero in the `running` status, and a second fire the same day
+   finds that run and does nothing. Every way the run ends closes the row.
 2. Read the customer's consent: which of the line's sweep sources are
    enabled, and the lowest cap across them. A line with NO enabled source
    takes nothing, because the sweep moves money out of a customer's account
@@ -283,6 +284,15 @@ A line opens with its sweep settings copied from the deployment's catalog:
 each source starts enabled or disabled exactly as the catalog declares it,
 because a bank that offers a source and starts it participating is stating
 its default and the customer's toggle is the opt-out.
+
+The run's own record says what happened, never a placeholder. The day is
+claimed at zero with a status that says it is still running, and the row is
+closed with `completed`, `skipped` or `failed` and the amount that actually
+moved before the function returns. A run that takes nothing closes as
+`completed` at zero with the reason it took nothing; a run whose ledger
+read failed closes as `failed`. The customer's repayment status reads that
+row, so a failed run must never be left looking like a night that took
+nothing: `nothing taken` is a claim the customer is entitled to trust.
 
 The catalog is the deployment's vocabulary, not the engine's: a bank decides
 which sources it offers (`credit_sweep_catalog`, written through
@@ -547,9 +557,13 @@ Schedule generation is pure computation and can run concurrently.
     is the opt-out; the built-in catalog declares every source disabled and
     the shipped pack ships them disabled, so nothing participates until the
     customer says so.
-15. **A sweep is idempotent per line per day.** One run a line a day,
-    recorded before any money moves, so a re-fired cron reuses the run
-    and cannot repay twice.
+15. **A sweep is idempotent per line per day, and says what happened.**
+    One run a line a day, claimed at zero in the `running` status before any
+    money moves, so a re-fired cron reuses the run and cannot repay twice.
+    Every way the run can end closes the claimed row with `completed`,
+    `skipped` or `failed` and the amount that actually moved: a run that
+    failed is shown to the customer as needing review, never as a night
+    that took nothing.
 16. **A customer reaches only their own line.** Every route a customer
     calls binds the line to the caller's own identity, taken from the
     token's subject and never from the request. A customer who names

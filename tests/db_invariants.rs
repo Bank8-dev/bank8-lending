@@ -22,7 +22,8 @@
 //! silent pass. Run them with `make test-db`.
 
 use bank8_lending_server::handlers::borrowing_base::{
-    certificate_already_issued, held_account_for_line, load_sweep_catalog, sweep_line_state,
+    certificate_already_issued, claim_sweep_day, close_run, held_account_for_line,
+    load_sweep_catalog, repayment_status_outcome, sweep_line_state, RepaymentStatusOutcome,
 };
 use sqlx::Row;
 use uuid::Uuid;
@@ -1413,6 +1414,115 @@ async fn the_sweep_sees_the_owed_draws_and_the_customers_consent() {
         quiet_take.amount,
         rust_decimal::Decimal::ZERO,
         "an opted-out line is never debited"
+    );
+}
+
+/// The day's run is claimed at zero in the `running` status and CLOSED with
+/// what actually happened. Every early return of the runner - took nothing,
+/// failed a ledger read, refused the ledger posting - comes through the
+/// recorder before the function returns, so a `running` row is never left
+/// behind and a failed run is never shown to the customer as a night that
+/// took nothing. The customer's repayment status reads this row; this asserts
+/// the claim, the close, and that the status it maps to is needs-review.
+#[sqlx::test]
+async fn a_failed_sweep_run_is_recorded_as_failed_not_left_claimed() {
+    let Some(pool) = pool().await else { return };
+    let env = Uuid::new_v4();
+    let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+
+    let line = Uuid::new_v4();
+    {
+        let mut tx = pool.begin().await.expect("begin");
+        sqlx::query(
+            "SELECT sentin8_set_tenant_context($1, NULL, NULL, NULL, false, false, false, NULL, 'lending')",
+        )
+        .bind(env)
+        .execute(&mut *tx)
+        .await
+        .expect("tenant context");
+        sqlx::query(
+            r#"INSERT INTO credit_lines (id, env_id, customer_id, account_id, repayment_account_id, denomination)
+               VALUES ($1, $2, $3, $4, $5, 'CAD')"#,
+        )
+        .bind(line)
+        .bind(env)
+        .bind(Uuid::new_v4())
+        .bind(Uuid::new_v4())
+        .bind(Uuid::new_v4())
+        .execute(&mut *tx)
+        .await
+        .expect("open line");
+        tx.commit().await.expect("commit fixture");
+    }
+
+    // The claim: claimed once, and a second claim the same day returns None.
+    let first = claim_sweep_day(&pool, env, line, today)
+        .await
+        .expect("claim the day");
+    assert!(first.is_some(), "the first claim owns the day");
+    let second = claim_sweep_day(&pool, env, line, today)
+        .await
+        .expect("second claim");
+    assert!(
+        second.is_none(),
+        "a re-fired cron cannot claim the day again"
+    );
+
+    let read_run = || async {
+        let mut tx = pool.begin().await.expect("begin read");
+        sqlx::query(
+            "SELECT sentin8_set_tenant_context($1, NULL, NULL, NULL, false, false, false, NULL, 'lending')",
+        )
+        .bind(env)
+        .execute(&mut *tx)
+        .await
+        .expect("tenant context");
+        let row: (String, rust_decimal::Decimal) = sqlx::query_as(
+            r#"SELECT status, amount FROM credit_sweep_runs
+                WHERE line_id = $1 AND run_date = $2"#,
+        )
+        .bind(line)
+        .bind(today)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("read run");
+        tx.commit().await.expect("commit read");
+        row
+    };
+
+    // While the run is in flight it is `running` at zero, and the customer
+    // sees needs-review rather than a claim that nothing was taken.
+    let (status, amount) = read_run().await;
+    assert_eq!(status, "running");
+    assert_eq!(amount, rust_decimal::Decimal::ZERO);
+    assert_eq!(
+        repayment_status_outcome(Some(&status), amount),
+        RepaymentStatusOutcome::NeedsReview,
+        "a run in flight never reads as nothing taken"
+    );
+
+    // A failed run is closed through the runner's own close_run path, which
+    // records the outcome before returning: the row is `failed` at zero, not
+    // left `running` and not left `completed`, and the customer's status says
+    // needs review.
+    let reply = close_run(
+        &pool,
+        env,
+        line,
+        today,
+        "failed",
+        rust_decimal::Decimal::ZERO,
+        "the ledger refused the repayment".to_string(),
+    )
+    .await;
+    assert_eq!(reply.status, "failed");
+    let (status, amount) = read_run().await;
+    assert_eq!(status, "failed");
+    assert_eq!(amount, rust_decimal::Decimal::ZERO);
+    assert_eq!(
+        repayment_status_outcome(Some(&status), amount),
+        RepaymentStatusOutcome::NeedsReview,
+        "a failed run needs review, never nothing taken"
     );
 }
 

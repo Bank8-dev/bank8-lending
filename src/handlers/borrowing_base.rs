@@ -118,7 +118,7 @@ pub struct RepaymentStatusResponse {
 pub fn repayment_status_outcome(status: Option<&str>, amount: Decimal) -> RepaymentStatusOutcome {
     match status {
         None => RepaymentStatusOutcome::NotRun,
-        Some(RUN_FAILED) => RepaymentStatusOutcome::NeedsReview,
+        Some(RUN_FAILED | RUN_RUNNING) => RepaymentStatusOutcome::NeedsReview,
         Some(RUN_COMPLETED) if amount > Decimal::ZERO => RepaymentStatusOutcome::Repaid,
         Some(RUN_COMPLETED | RUN_SKIPPED) => RepaymentStatusOutcome::NothingTaken,
         Some(_) => RepaymentStatusOutcome::NeedsReview,
@@ -2682,9 +2682,12 @@ pub struct SweepRunResult {
     pub detail: String,
 }
 
+/// `running` while the day's run is in flight - the row is claimed at zero
+/// with this status and closed with the outcome before the run returns;
 /// `completed` when the run repaid or deliberately took nothing; `skipped`
 /// when the day's run already existed and nothing was done; `failed` when
 /// the money did not move and the ledger's reason is recorded verbatim.
+const RUN_RUNNING: &str = "running";
 const RUN_COMPLETED: &str = "completed";
 const RUN_SKIPPED: &str = "skipped";
 const RUN_FAILED: &str = "failed";
@@ -2858,6 +2861,80 @@ pub async fn run_nightly_payback_sweep(
     Ok(results)
 }
 
+/// Claim the day's run for a line before any money moves.
+///
+/// Inserts the `(line, day)` row at zero in the `running` status. The unique
+/// key admits one run a day: a second fire gets `Ok(None)` - the day was
+/// already claimed - and takes nothing. The caller owns nothing here: the
+/// transaction and the tenant context are set inside, so a caller cannot read
+/// or write these rows without them.
+///
+/// A database error is returned as `Err`, never mistaken for "already
+/// claimed".
+pub async fn claim_sweep_day(
+    pool: &sqlx::PgPool,
+    env_id: Uuid,
+    line_id: Uuid,
+    today: chrono::NaiveDate,
+) -> Result<Option<Uuid>, (StatusCode, String)> {
+    let mut tx = pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut tx, env_id).await;
+    let claimed: Option<Uuid> = sqlx::query_scalar(
+        r#"INSERT INTO credit_sweep_runs (env_id, line_id, run_date, amount, status, detail)
+           VALUES ($1, $2, $3, 0, $4, $5)
+           ON CONFLICT (line_id, run_date) DO NOTHING
+           RETURNING id"#,
+    )
+    .bind(env_id)
+    .bind(line_id)
+    .bind(today)
+    .bind(RUN_RUNNING)
+    .bind("claimed before any money moved")
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(err_db)?;
+    tx.commit().await.map_err(err_db)?;
+    Ok(claimed)
+}
+
+/// Close the day's run with what actually happened.
+///
+/// A claimed row starts `running`; every way the run can end - took nothing,
+/// took an amount, failed - closes it through here before the function
+/// returns. The customer's repayment status reads this row, so a run that
+/// failed must not be left looking like a night that took nothing.
+///
+/// The transaction and the tenant context are owned inside, so the write
+/// cannot land without them.
+pub async fn record_sweep_outcome(
+    pool: &sqlx::PgPool,
+    env_id: Uuid,
+    line_id: Uuid,
+    today: chrono::NaiveDate,
+    status: &str,
+    amount: Decimal,
+    detail: &str,
+) -> Result<(), (StatusCode, String)> {
+    let mut tx = pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut tx, env_id).await;
+    sqlx::query(
+        r#"UPDATE credit_sweep_runs
+              SET amount = $4, status = $5, detail = $6
+            WHERE line_id = $1 AND run_date = $2 AND env_id = $3"#,
+    )
+    .bind(line_id)
+    .bind(today)
+    .bind(env_id)
+    .bind(amount)
+    .bind(status)
+    .bind(detail)
+    .execute(&mut *tx)
+    .await
+    .map_err(err_db)?;
+    tx.commit().await.map_err(err_db)?;
+    Ok(())
+}
+
 /// What the sweep needs from the database for one line: the draws still
 /// outstanding and what the customer allowed.
 ///
@@ -2931,6 +3008,40 @@ async fn sweep_line_state_on(
     Ok((outstanding, consent))
 }
 
+/// Close the claimed day's run with its outcome and build the per-line reply.
+///
+/// Every exit that does not close the run itself comes through here, so a
+/// `running` row is never left behind and a failed run is never shown to the
+/// customer as a night that took nothing.
+pub async fn close_run(
+    pool: &sqlx::PgPool,
+    env_id: Uuid,
+    line_id: Uuid,
+    today: chrono::NaiveDate,
+    status: &'static str,
+    amount: Decimal,
+    detail: String,
+) -> SweepRunResult {
+    let recorded =
+        record_sweep_outcome(pool, env_id, line_id, today, status, amount, &detail).await;
+    if recorded.is_err() && status != RUN_FAILED {
+        // The outcome could not be written. The run stays `running`, which the
+        // customer sees as needing review rather than as nothing taken.
+        return SweepRunResult {
+            line_id,
+            amount,
+            status: RUN_FAILED.to_string(),
+            detail: format!("the run's outcome could not be recorded: {detail}"),
+        };
+    }
+    SweepRunResult {
+        line_id,
+        amount,
+        status: status.to_string(),
+        detail,
+    }
+}
+
 /// The sweep for one line. Never fails the whole run: a line that cannot be
 /// swept is recorded as `failed` with its reason, and the next line runs.
 #[allow(clippy::too_many_arguments)]
@@ -2945,58 +3056,18 @@ async fn sweep_one_line(
     let today: chrono::NaiveDate = chrono::Utc::now().date_naive();
     // 1. Claim the day BEFORE any money moves. The (line, day) key admits one
     //    run; a re-fired cron reads the existing row and takes nothing.
-    let claim: Option<Uuid> = {
-        let mut tx = match state.pool.begin().await {
-            Ok(tx) => tx,
-            Err(e) => {
-                return SweepRunResult {
-                    line_id,
-                    amount: Decimal::ZERO,
-                    status: RUN_FAILED.to_string(),
-                    detail: format!("the day's run could not be claimed: {e}"),
-                };
-            }
-        };
-        set_tenant_context(&mut tx, env_id).await;
-        // ON CONFLICT DO NOTHING: a second fire the same day inserts nothing
-        // and returns no row. A database error is NOT "no row" - it is
-        // surfaced as a failure, never mistaken for an already-claimed day.
-        let claimed = sqlx::query_scalar(
-            r#"INSERT INTO credit_sweep_runs (env_id, line_id, run_date, amount, status, detail)
-               VALUES ($1, $2, $3, 0, $4, $5)
-               ON CONFLICT (line_id, run_date) DO NOTHING
-               RETURNING id"#,
-        )
-        .bind(env_id)
-        .bind(line_id)
-        .bind(today)
-        .bind(RUN_COMPLETED)
-        .bind("claimed before any money moved")
-        .fetch_optional(&mut *tx)
-        .await;
-        match claimed {
-            Ok(id) => {
-                if let Err(e) = tx.commit().await {
-                    return SweepRunResult {
-                        line_id,
-                        amount: Decimal::ZERO,
-                        status: RUN_FAILED.to_string(),
-                        detail: format!("the day's run could not be claimed: {e}"),
-                    };
-                }
-                id
-            }
-            Err(e) => {
-                return SweepRunResult {
-                    line_id,
-                    amount: Decimal::ZERO,
-                    status: RUN_FAILED.to_string(),
-                    detail: format!("the day's run could not be claimed: {e}"),
-                };
-            }
+    let claimed = match claim_sweep_day(&state.pool, env_id, line_id, today).await {
+        Ok(claimed) => claimed,
+        Err((_, reason)) => {
+            return SweepRunResult {
+                line_id,
+                amount: Decimal::ZERO,
+                status: RUN_FAILED.to_string(),
+                detail: format!("the day's run could not be claimed: {reason}"),
+            };
         }
     };
-    if claim.is_none() {
+    if claimed.is_none() {
         // A second fire the same day: the day's run already exists. Nothing
         // is done, and the existing run's figures are not touched.
         return SweepRunResult {
@@ -3006,14 +3077,6 @@ async fn sweep_one_line(
             detail: "the day's run already exists".to_string(),
         };
     }
-
-    // A helper that records the outcome on the claimed run and returns it.
-    let finish = |status: &'static str, amount: Decimal, detail: String| SweepRunResult {
-        line_id,
-        amount,
-        status: status.to_string(),
-        detail,
-    };
 
     // 2. Read the customer's consent and what is owed, BEFORE asking the
     //    ledger anything. A line whose sources are all disabled has
@@ -3028,19 +3091,29 @@ async fn sweep_one_line(
     let (outstanding, consent) = match sweep_line_state(&state.pool, env_id, line_id).await {
         Ok(state_of_line) => state_of_line,
         Err((_, reason)) => {
-            return finish(
+            return close_run(
+                &state.pool,
+                env_id,
+                line_id,
+                today,
                 RUN_FAILED,
                 Decimal::ZERO,
                 format!("draws unreadable: {reason}"),
             )
+            .await;
         }
     };
     if !consent.enabled {
-        return finish(
+        return close_run(
+            &state.pool,
+            env_id,
+            line_id,
+            today,
             RUN_COMPLETED,
             Decimal::ZERO,
             "the customer has not enabled a repayment source".to_string(),
-        );
+        )
+        .await;
     }
     let owed: Decimal = outstanding.iter().map(|(_, o)| *o).sum();
 
@@ -3049,35 +3122,59 @@ async fn sweep_one_line(
     // The repayment account must never be the settlement account: a draw
     // leaves it and a repayment enters it, so taking from it moves nothing.
     if source_account == funding_account {
-        return finish(
+        return close_run(
+            &state.pool,
+            env_id,
+            line_id,
+            today,
             RUN_COMPLETED,
             Decimal::ZERO,
             "the repayment account is the settlement account".to_string(),
-        );
+        )
+        .await;
     }
     let rate = match live_rate(state, env_id, source_account).await {
         Ok(r) => r,
         Err((_, reason)) => {
-            return finish(RUN_FAILED, Decimal::ZERO, reason);
+            return close_run(
+                &state.pool,
+                env_id,
+                line_id,
+                today,
+                RUN_FAILED,
+                Decimal::ZERO,
+                reason,
+            )
+            .await;
         }
     };
     // A rate that was never confirmed, or not within the window, is
     // unknown rather than cheap: the run takes nothing rather than take on
     // yesterday's rate.
     let (Some(_rate), Some(confirmed_at)) = (rate.rate, rate.rate_confirmed_at) else {
-        return finish(
+        return close_run(
+            &state.pool,
+            env_id,
+            line_id,
+            today,
             RUN_COMPLETED,
             Decimal::ZERO,
             "no confirmed rate for the repayment account".to_string(),
-        );
+        )
+        .await;
     };
     let stale_after = chrono::Duration::hours(SWEEP_RATE_STALE_AFTER_HOURS);
     if chrono::Utc::now() - confirmed_at > stale_after {
-        return finish(
+        return close_run(
+            &state.pool,
+            env_id,
+            line_id,
+            today,
             RUN_COMPLETED,
             Decimal::ZERO,
             "the repayment account's rate is stale".to_string(),
-        );
+        )
+        .await;
     }
 
     // 4. What has arrived: the account's available balance, from the same
@@ -3085,7 +3182,16 @@ async fn sweep_one_line(
     let available = match live_available(state, env_id, source_account, denomination).await {
         Ok(a) => a,
         Err((_, reason)) => {
-            return finish(RUN_FAILED, Decimal::ZERO, reason);
+            return close_run(
+                &state.pool,
+                env_id,
+                line_id,
+                today,
+                RUN_FAILED,
+                Decimal::ZERO,
+                reason,
+            )
+            .await;
         }
     };
 
@@ -3099,7 +3205,16 @@ async fn sweep_one_line(
             SweepCeiling::Cap => "the customer's cap is zero",
             SweepCeiling::Debt => "nothing to take",
         };
-        return finish(RUN_COMPLETED, Decimal::ZERO, reason.to_string());
+        return close_run(
+            &state.pool,
+            env_id,
+            line_id,
+            today,
+            RUN_COMPLETED,
+            Decimal::ZERO,
+            reason.to_string(),
+        )
+        .await;
     }
 
     // 6. Move the money, then record it. If the ledger refuses, nothing is
@@ -3120,11 +3235,16 @@ async fn sweep_one_line(
     let posting_id = match posting {
         Ok(id) => id,
         Err((_, reason)) => {
-            return finish(
+            return close_run(
+                &state.pool,
+                env_id,
+                line_id,
+                today,
                 RUN_FAILED,
                 Decimal::ZERO,
                 format!("the ledger refused the repayment: {reason}"),
-            );
+            )
+            .await;
         }
     };
 
@@ -3171,13 +3291,14 @@ async fn sweep_one_line(
         sqlx::query(
             r#"UPDATE credit_sweep_runs
                   SET amount = $3, status = $4, detail = $5
-                WHERE line_id = $1 AND run_date = $2"#,
+                WHERE line_id = $1 AND run_date = $2 AND env_id = $6"#,
         )
         .bind(line_id)
         .bind(today)
         .bind(take.amount)
         .bind(RUN_COMPLETED)
         .bind("repaid from the repayment account")
+        .bind(env_id)
         .execute(&mut *tx)
         .await
         .map_err(err_db)?;
@@ -3186,28 +3307,34 @@ async fn sweep_one_line(
     }
     .await;
     match recorded {
-        Ok(()) => finish(
-            RUN_COMPLETED,
-            take.amount,
-            format!(
+        Ok(()) => SweepRunResult {
+            line_id,
+            amount: take.amount,
+            status: RUN_COMPLETED.to_string(),
+            detail: format!(
                 "repaid from the repayment account, bounded by {:?}",
                 take.bounded_by
             ),
-        ),
+        },
         Err((status, reason)) => {
             // The money moved and the record did not. That is the one state
-            // the run must never hide, so the run stays FAILED at zero -
-            // nothing was recorded, so nothing is counted as repaid - and
-            // the detail carries the posting id, so the movement is
-            // reconciled by its evidence rather than re-run and posted twice.
+            // the run must never hide, so the run is closed FAILED at zero -
+            // nothing was recorded, so nothing is counted as repaid - and the
+            // detail carries the posting id, so the movement is reconciled by
+            // its evidence rather than re-run and posted twice.
             let _ = status;
-            finish(
+            close_run(
+                &state.pool,
+                env_id,
+                line_id,
+                today,
                 RUN_FAILED,
                 Decimal::ZERO,
                 format!(
                     "the repayment posted ({posting_id}) but could not be recorded: {reason}; reconcile by posting id"
                 ),
             )
+            .await
         }
     }
 }

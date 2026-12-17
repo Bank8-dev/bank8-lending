@@ -582,15 +582,18 @@ CREATE TABLE IF NOT EXISTS lending.credit_sweep_settings (
 );
 
 -- One sweep execution, idempotent per (line, date). What it repaid is a
--- lending repayment through the normal facility path.
+-- lending repayment through the normal facility path. A claimed run starts
+-- `running` and is closed with `completed`, `skipped` or `failed` and the
+-- amount that actually moved: a run that failed must never be left looking
+-- like a night that took nothing.
 CREATE TABLE IF NOT EXISTS lending.credit_sweep_runs (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     env_id          UUID NOT NULL,
     line_id         UUID NOT NULL REFERENCES lending.credit_lines(id),
     run_date        DATE NOT NULL,
     amount          NUMERIC(28,10) NOT NULL DEFAULT 0,
-    status          TEXT NOT NULL DEFAULT 'completed'
-                    CHECK (status IN ('completed', 'skipped', 'failed')),
+    status          TEXT NOT NULL DEFAULT 'running'
+                    CHECK (status IN ('running', 'completed', 'skipped', 'failed')),
     detail          TEXT,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (line_id, run_date)
