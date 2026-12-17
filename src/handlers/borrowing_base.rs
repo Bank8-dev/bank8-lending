@@ -162,6 +162,13 @@ pub struct ValuationRequest {
     pub value: Decimal,
     #[serde(default)]
     pub confidence_low: Option<Decimal>,
+    /// What is already secured against the asset at the time of the reading:
+    /// a property's first mortgage and any other charge already registered.
+    /// Zero for a securities position. A second charge sits behind the first,
+    /// so the class lends its LTV share of value LESS this figure (DESIGN.md
+    /// "A property counts as EQUITY, not as its price").
+    #[serde(default)]
+    pub encumbrance: Option<Decimal>,
     pub observed_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -1542,10 +1549,12 @@ pub(crate) async fn issue_certificate(
     })?;
 
     // Today's readings: the latest per collateral link, with freshness
-    // against the policy's stale window.
+    // against the policy's stale window. The encumbrance rides the reading,
+    // so a prior charge ages exactly like the value it is deducted from.
     let reading_rows = sqlx::query(
         r#"SELECT DISTINCT ON (l.id) l.source_kind, v.value,
                   COALESCE(v.confidence_low, v.value) AS effective_value,
+                  v.encumbrance,
                   v.observed_at
              FROM credit_collateral_links l
              JOIN credit_collateral_valuations v ON v.link_id = l.id
@@ -1567,6 +1576,7 @@ pub(crate) async fn issue_certificate(
                 // The LOW end of the confidence interval when provided -
                 // underwriting never rides the point estimate.
                 effective_value: r.get("effective_value"),
+                encumbrance: r.get("encumbrance"),
                 fresh: observed >= stale_cutoff,
             }
         })
@@ -3436,6 +3446,7 @@ pub async fn land_reading(
     )
     .await?;
     validate_reading(req.value)?;
+    validate_encumbrance(req.encumbrance)?;
     let env_id = resolve_target_env(&a, &teq).await?;
     let mut tx = state.pool.begin().await.map_err(err_db)?;
     set_tenant_context(&mut tx, env_id).await;
@@ -3460,13 +3471,14 @@ pub async fn land_reading(
     .map_err(err_db)?;
     let reading = sqlx::query(
         r#"INSERT INTO credit_collateral_valuations
-             (env_id, link_id, value, confidence_low, observed_at)
-           VALUES ($1, $2, $3, $4, $5) RETURNING id, value, observed_at"#,
+             (env_id, link_id, value, confidence_low, encumbrance, observed_at)
+           VALUES ($1, $2, $3, $4, $5, $6) RETURNING id, value, observed_at"#,
     )
     .bind(env_id)
     .bind(link)
     .bind(req.value)
     .bind(req.confidence_low)
+    .bind(req.encumbrance.unwrap_or(Decimal::ZERO))
     .bind(req.observed_at)
     .fetch_one(&mut *tx)
     .await
@@ -3481,6 +3493,7 @@ pub async fn land_reading(
             "link_id": link,
             "value": req.value.to_string(),
             "confidence_low": req.confidence_low.map(|v| v.to_string()),
+            "encumbrance": req.encumbrance.unwrap_or(Decimal::ZERO).to_string(),
         }),
     )
     .await
@@ -3495,6 +3508,7 @@ pub async fn land_reading(
         "id": reading.get::<Uuid, _>("id"),
         "link_id": link,
         "value": req.value.to_string(),
+        "encumbrance": req.encumbrance.unwrap_or(Decimal::ZERO).to_string(),
         "observed_at": reading.get::<chrono::DateTime<chrono::Utc>, _>("observed_at").to_rfc3339(),
     })))
 }
@@ -3558,6 +3572,19 @@ pub fn validate_reading(value: Decimal) -> Result<(), (StatusCode, String)> {
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
             "value must not be negative".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The prior charge a property reading carries must not be negative: a
+/// negative encumbrance is a feed defect, and it would silently RAISE a
+/// limit above what the security can secure.
+pub fn validate_encumbrance(encumbrance: Option<Decimal>) -> Result<(), (StatusCode, String)> {
+    if encumbrance.is_some_and(|e| e < Decimal::ZERO) {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "encumbrance must not be negative".into(),
         ));
     }
     Ok(())

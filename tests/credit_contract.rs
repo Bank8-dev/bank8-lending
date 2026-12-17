@@ -31,9 +31,9 @@ use bank8_lending_server::borrowing_base::{
     decide_authorization, ComputedCertificate, Decision, Tranche,
 };
 use bank8_lending_server::handlers::borrowing_base::{
-    decide_for, tranches_for, validate_policy, validate_reading, AuthorisationRequest,
-    CertificateResponse, LtvEntryBody, LtvPolicyBody, OpenLineRequest, SweepSettingUpdate,
-    ValuationRequest, GRACE_TRANCHE,
+    decide_for, tranches_for, validate_encumbrance, validate_policy, validate_reading,
+    AuthorisationRequest, CertificateResponse, LtvEntryBody, LtvPolicyBody, OpenLineRequest,
+    SweepSettingUpdate, ValuationRequest, GRACE_TRANCHE,
 };
 use rust_decimal::Decimal;
 use uuid::Uuid;
@@ -172,6 +172,27 @@ fn a_valuation_without_a_confidence_band_decodes() {
     let req: ValuationRequest = serde_json::from_value(json).expect("decode");
     assert_eq!(req.value, dec("15000.00"));
     assert!(req.confidence_low.is_none());
+    assert!(
+        req.encumbrance.is_none(),
+        "a reading with no prior charge is unencumbered, not refused"
+    );
+}
+
+#[test]
+fn a_property_reading_carries_the_prior_charge_against_it() {
+    // What is already secured against the asset is part of the reading, so
+    // it ages with the value it is deducted from (DESIGN.md "A property
+    // counts as EQUITY, not as its price").
+    let json = serde_json::json!({
+        "source_kind": "property",
+        "source_ref": "home-1",
+        "value": "1000000.00",
+        "confidence_low": "900000.00",
+        "encumbrance": "550000.00",
+        "observed_at": "2026-12-04T10:00:00Z"
+    });
+    let req: ValuationRequest = serde_json::from_value(json).expect("decode");
+    assert_eq!(req.encumbrance, Some(dec("550000.00")));
 }
 
 #[test]
@@ -493,4 +514,19 @@ fn a_negative_reading_is_refused() {
 fn a_zero_reading_is_accepted() {
     // A zero valuation is real (a position closed out); it is not a defect.
     validate_reading(Decimal::ZERO).expect("zero is a legitimate reading");
+}
+
+#[test]
+fn a_negative_encumbrance_is_refused() {
+    // A negative prior charge would silently RAISE a limit above what the
+    // security can secure: it is a feed defect, not a customer state.
+    let (status, msg) = validate_encumbrance(Some(dec("-0.01"))).expect_err("must refuse");
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(msg.contains("must not be negative"), "got: {msg}");
+}
+
+#[test]
+fn an_unencumbered_or_zero_encumbrance_is_accepted() {
+    validate_encumbrance(None).expect("no prior charge is legitimate");
+    validate_encumbrance(Some(Decimal::ZERO)).expect("a cleared charge is legitimate");
 }

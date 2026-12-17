@@ -228,6 +228,24 @@ switch captures it (`bank8-payments`, which settles the ledger hold) and
 lending turns the approved decision into a draw, through
 `POST /v1/authorisations/{id}/capture`.
 
+**A property counts as EQUITY, not as its price.** A reading for a property
+carries the amount already secured against it - the first mortgage and any
+other charge already registered - and the certificate lends against what is
+left. The arithmetic is the documented one: the class value is counted at
+its LTV and the prior charges are then taken off that class's lendable
+amount, floored at zero. A $1,000,000 home at a 0.75 class LTV with a
+$550,000 first mortgage lends `1,000,000 * 0.75 - 550,000 = 200,000`, never
+`750,000`: a second charge sits BEHIND the first, so the first lender is
+paid before this line is. The ceiling still applies to the gross collateral
+value, because the ceiling exists to stop correlated classes being added
+together, not to re-price the security. A securities reading carries a zero
+encumbrance and its arithmetic is unchanged. The prior-charge figure is part
+of the reading, so it ages exactly like the value it is deducted from: a
+stale reading contributes nothing, and an unconfirmed mortgage balance is
+not assumed to be zero - a property reading with no encumbrance supplied
+counts as unencumbered, which is the same posture as a value with no
+confidence band (the reading is what the feed said).
+
 **The sweep chooses by yield.** Money moves by one rule in two
 directions: idle money sits where it earns the most, and a repayment is
 taken from where it earns the least, so the best-yielding money stays

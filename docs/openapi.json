@@ -1060,7 +1060,7 @@
         "tags": [
           "lines"
         ],
-        "summary": "`GET /v1/credit-lines` - the caller's lines (holder-scoped by the\nRLS policies; a customer sees only their own).",
+        "summary": "`GET /v1/credit-lines` - the caller's lines. A customer sees only their\nown; a service token sees the environment's (DESIGN.md invariant 16).",
         "operationId": "list_lines",
         "responses": {
           "200": {
@@ -5334,6 +5334,13 @@
               "string",
               "null"
             ]
+          },
+          "encumbrance": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What is already secured against the asset at the time of the reading:\na property's first mortgage and any other charge already registered.\nZero for a securities position. A second charge sits behind the first,\nso the class lends its LTV share of value LESS this figure (DESIGN.md\n\"A property counts as EQUITY, not as its price\")."
           },
           "observed_at": {
             "type": "string",

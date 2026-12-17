@@ -468,6 +468,10 @@ CREATE TABLE IF NOT EXISTS lending.credit_collateral_links (
 
 -- Immutable feed readings: the recompute input, never overwritten. A new
 -- reading is new truth; the certificate names what it consumed.
+-- `encumbrance` is what is already secured against the asset at the time
+-- of the reading - a property's first mortgage and any other registered
+-- charge. A second charge sits behind the first, so the class lends its
+-- LTV share of value LESS this figure. Zero for a securities position.
 CREATE TABLE IF NOT EXISTS lending.credit_collateral_valuations (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     env_id          UUID NOT NULL,
@@ -476,6 +480,10 @@ CREATE TABLE IF NOT EXISTS lending.credit_collateral_valuations (
     -- The LOW end of a confidence interval when a feed provides one;
     -- underwriting never rides the point estimate.
     confidence_low  NUMERIC(28,10),
+    -- What is already secured against the asset (a property's first
+    -- mortgage and any registered charge). Never negative; a negative
+    -- figure is a feed defect and is refused with the value.
+    encumbrance     NUMERIC(28,10) NOT NULL DEFAULT 0 CHECK (encumbrance >= 0),
     observed_at     TIMESTAMPTZ NOT NULL,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );

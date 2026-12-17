@@ -62,6 +62,12 @@ pub struct CollateralReading {
     /// The reading's value; underwriting consumes the LOW end of the
     /// confidence interval when one exists, never the point estimate.
     pub effective_value: Decimal,
+    /// What is already secured against the asset - the first mortgage and
+    /// any other charge already registered on a property. Zero for a
+    /// securities position. A second charge sits behind the first, so the
+    /// class lends its LTV share of value LESS this figure (DESIGN.md "A
+    /// property counts as EQUITY, not as its price").
+    pub encumbrance: Decimal,
     /// Whether the reading is fresh (within the policy's stale window).
     pub fresh: bool,
 }
@@ -161,18 +167,25 @@ pub fn compute_certificate(
         amount: collateral_total,
     });
 
-    // 2. The ladder, per class, with the concentration cap.
+    // 2. The ladder, per class, with the concentration cap. A class that
+    //    carries an existing charge (a property behind a first mortgage)
+    //    lends its LTV share of value LESS that charge: a second charge
+    //    sits behind the first, so the prior lender is paid before this
+    //    line is. Floored at zero - an underwater property contributes
+    //    nothing, never a negative lendable.
     let mut lendable = Decimal::ZERO;
+    let mut encumbrance_total = Decimal::ZERO;
     for entry in &policy.entries {
-        let class_value: Decimal = readings
+        let fresh_in_class = readings
             .iter()
-            .filter(|r| r.fresh && r.class == entry.class)
-            .map(|r| r.effective_value)
-            .sum();
+            .filter(|r| r.fresh && r.class == entry.class);
+        let class_value: Decimal = fresh_in_class.clone().map(|r| r.effective_value).sum();
+        let class_encumbrance: Decimal = fresh_in_class.map(|r| r.encumbrance).sum();
+        encumbrance_total += class_encumbrance;
         if class_value <= Decimal::ZERO {
             continue;
         }
-        let mut class_lendable = class_value * entry.ltv;
+        let mut class_lendable = (class_value * entry.ltv - class_encumbrance).max(Decimal::ZERO);
         if let Some(cap) = entry.cap_pct {
             let cap_amount = collateral_total * cap;
             if class_lendable > cap_amount {
@@ -180,6 +193,13 @@ pub fn compute_certificate(
             }
         }
         lendable += class_lendable;
+    }
+    if encumbrance_total > Decimal::ZERO {
+        rows.push(CertificateRow {
+            key: "encumbrance".into(),
+            label: "Existing charge secured against collateral".into(),
+            amount: encumbrance_total,
+        });
     }
     rows.push(CertificateRow {
         key: "lendable".into(),
@@ -562,6 +582,23 @@ mod tests {
         CollateralReading {
             class: class.into(),
             effective_value: dec(value),
+            encumbrance: Decimal::ZERO,
+            fresh,
+        }
+    }
+
+    /// A property reading that carries what is already secured against it (a
+    /// first mortgage and any registered charge).
+    fn encumbered_reading(
+        class: &str,
+        value: &str,
+        encumbrance: &str,
+        fresh: bool,
+    ) -> CollateralReading {
+        CollateralReading {
+            class: class.into(),
+            effective_value: dec(value),
+            encumbrance: dec(encumbrance),
             fresh,
         }
     }
@@ -657,6 +694,120 @@ mod tests {
         // 100000 * 0.5 = 50000 would stand; the 10% concentration cap of
         // the TOTAL collateral (100000) is 10000.
         assert_eq!(cert.lendable, dec("10000"));
+    }
+
+    // ── Property counts as equity, not as its price ──────────────────
+
+    #[test]
+    fn a_property_lends_its_ltv_share_less_the_first_mortgage() {
+        // The documented worked example: a $1,000,000 home at a 0.75 class
+        // LTV carrying a $550,000 first mortgage lends $200,000 - never the
+        // $750,000 a price-only calculation would allow. A second charge
+        // sits behind the first, so the prior lender is paid before this
+        // line is.
+        let cert = compute_certificate(
+            &policy(),
+            &[encumbered_reading("property", "1000000", "550000", true)],
+            dec("0"),
+            dec("0"),
+        )
+        .expect("certificate");
+        assert_eq!(
+            cert.lendable,
+            dec("200000"),
+            "1,000,000 * 0.75 - 550,000 = 200,000"
+        );
+        // The combined ceiling also bites here: 1,000,000 * 0.5 = 500,000 is
+        // above the 200,000 lendable, so the equity figure is the limit.
+        assert_eq!(cert.credit_limit, dec("200000"));
+    }
+
+    #[test]
+    fn a_property_underwater_contributes_nothing_not_a_negative() {
+        // A first mortgage larger than the LTV share leaves no room for a
+        // second charge. The class contributes zero and never drags the
+        // combined lendable negative.
+        let cert = compute_certificate(
+            &policy(),
+            &[
+                reading("securities", "100000", true),
+                encumbered_reading("property", "500000", "500000", true),
+            ],
+            dec("0"),
+            dec("0"),
+        )
+        .expect("certificate");
+        assert_eq!(
+            cert.lendable,
+            dec("50000"),
+            "only the securities half lends"
+        );
+    }
+
+    #[test]
+    fn a_stale_property_reading_contributes_nothing_even_with_a_fresh_mortgage() {
+        // The prior charge rides the reading, so a stale valuation must not
+        // still deduct its old mortgage from a live limit.
+        let cert = compute_certificate(
+            &policy(),
+            &[encumbered_reading("property", "1000000", "550000", false)],
+            dec("0"),
+            dec("0"),
+        )
+        .expect("certificate");
+        assert_eq!(cert.collateral_total, dec("0"));
+        assert_eq!(cert.lendable, dec("0"));
+    }
+
+    #[test]
+    fn an_unencumbered_property_is_unchanged_and_adds_no_encumbrance_row() {
+        // A securities position carries a zero encumbrance, so the row set
+        // and the arithmetic are exactly as they were before the rule.
+        let cert = compute_certificate(
+            &policy(),
+            &[reading("securities", "100000", true)],
+            dec("0"),
+            dec("0"),
+        )
+        .expect("certificate");
+        assert_eq!(cert.lendable, dec("50000"));
+        assert!(
+            !cert.rows.iter().any(|r| r.key == "encumbrance"),
+            "no encumbrance row when nothing is secured against the asset"
+        );
+    }
+
+    #[test]
+    fn an_encumbered_property_shows_the_prior_charge_row() {
+        // The customer reads why the figure is what it is: the prior charge
+        // is its own row, placed before the lendable line it reduces.
+        let cert = compute_certificate(
+            &policy(),
+            &[encumbered_reading("property", "1000000", "550000", true)],
+            dec("0"),
+            dec("0"),
+        )
+        .expect("certificate");
+        let keys: Vec<&str> = cert.rows.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "collateral_total",
+                "encumbrance",
+                "lendable",
+                "credit_limit",
+                "drawn",
+                "held",
+                "available"
+            ],
+            "the prior charge is a row above the figure it reduces"
+        );
+        let row = cert
+            .rows
+            .iter()
+            .find(|r| r.key == "encumbrance")
+            .expect("encumbrance row");
+        assert_eq!(row.amount, dec("550000"));
     }
 
     #[test]
