@@ -1712,6 +1712,11 @@ pub const GRACE_TRANCHE: i64 = 500;
 /// room, so this function's ordering IS the commercial behaviour - which is
 /// why it is a separate, testable unit rather than two literals inside the
 /// handler.
+///
+/// The second tranche is keyed `collateral`, not by a security class: the
+/// engine serves a line backed by securities, a line backed by home equity,
+/// and a combined line from the same certificate, so a purchase's attribution
+/// names what it draws on rather than a class this line may not hold.
 pub fn tranches_for(certificate: &ComputedCertificate) -> Vec<Tranche> {
     vec![
         Tranche {
@@ -1719,7 +1724,7 @@ pub fn tranches_for(certificate: &ComputedCertificate) -> Vec<Tranche> {
             remaining: Decimal::from(GRACE_TRANCHE),
         },
         Tranche {
-            key: "securities".into(),
+            key: "collateral".into(),
             remaining: certificate.available,
         },
     ]

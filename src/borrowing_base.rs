@@ -841,7 +841,7 @@ mod tests {
                 remaining: dec("500"),
             },
             Tranche {
-                key: "securities".into(),
+                key: "collateral".into(),
                 remaining: dec("25000"),
             },
         ]
@@ -887,7 +887,7 @@ mod tests {
         assert_eq!(
             d,
             Decision::Approve {
-                tranche: "securities".into()
+                tranche: "collateral".into()
             }
         );
     }
@@ -907,7 +907,7 @@ mod tests {
             d,
             Decision::ApprovePartial {
                 amount: dec("1000"),
-                tranche: "securities".into()
+                tranche: "collateral".into()
             }
         );
         // And without the partial policy: a decline.
@@ -977,7 +977,7 @@ mod tests {
         assert_eq!(
             d,
             Decision::Approve {
-                tranche: "securities".into()
+                tranche: "collateral".into()
             },
             "900 exceeds grace (500), so the collateral tranche funds it"
         );
@@ -997,7 +997,7 @@ mod tests {
                 remaining: dec("1"),
             },
             Tranche {
-                key: "securities".into(),
+                key: "collateral".into(),
                 remaining: dec("2"),
             },
         ];
@@ -1005,7 +1005,7 @@ mod tests {
         assert_eq!(
             d,
             Decision::Approve {
-                tranche: "securities".into()
+                tranche: "collateral".into()
             },
             "no tranche has room, so the last one names the liability"
         );

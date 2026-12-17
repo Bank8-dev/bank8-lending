@@ -283,11 +283,28 @@ fn the_waterfall_is_grace_then_collateral() {
     let c = certificate("25000");
     let t = tranches_for(&c);
     let keys: Vec<&str> = t.iter().map(|x| x.key.as_str()).collect();
-    assert_eq!(keys, vec!["grace", "securities"]);
+    assert_eq!(keys, vec!["grace", "collateral"]);
     assert_eq!(t[0].remaining, Decimal::from(GRACE_TRANCHE));
     assert_eq!(
         t[1].remaining, c.available,
         "the collateral tranche is exactly the certificate's headroom"
+    );
+}
+
+#[test]
+fn the_collateral_tranche_is_named_for_what_it_draws_not_by_a_class() {
+    // A property-backed line and a securities-backed line share one engine.
+    // A purchase on the property card must not be attributed to a securities
+    // tranche the customer does not hold: the tranche key names collateral.
+    let c = certificate("25000");
+    let keys: Vec<String> = tranches_for(&c).into_iter().map(|t| t.key).collect();
+    assert!(
+        !keys.iter().any(|k| k == "securities"),
+        "a property line's attribution must not claim a securities tranche"
+    );
+    assert!(
+        keys.iter().any(|k| k == "collateral"),
+        "the collateral-backed key is class-neutral"
     );
 }
 
@@ -338,7 +355,7 @@ fn decide_for_approves_a_large_purchase_from_collateral() {
     assert_eq!(
         decide_for("active", &c, dec("5000"), false),
         Decision::Approve {
-            tranche: "securities".into()
+            tranche: "collateral".into()
         }
     );
 }
