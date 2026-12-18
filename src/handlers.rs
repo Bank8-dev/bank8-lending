@@ -2042,7 +2042,7 @@ pub(crate) async fn post_to_ledger(
 /// through leaves the movement half-applied - some lenders paid, others not -
 /// with no compensating entry and nothing to retry against.
 #[allow(clippy::too_many_arguments)]
-async fn post_batch_to_ledger(
+pub(crate) async fn post_batch_to_ledger(
     state: &AppState,
     batch_id: &str,
     idempotency_key: &str,

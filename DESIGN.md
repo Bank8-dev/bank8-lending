@@ -285,6 +285,12 @@ cannot be withdrawn to settle a purchase without a penalty, so it is
 excluded from repayment whatever its rate. Whether idle money may be
 parked in one is a separate, later question.
 
+The second direction is the same rule: a repayment is taken from the place
+that earns the least, so the best-yielding money stays invested. The
+customer's places are ranked by the ledger's effective rate, lowest first;
+a line's repayment account is one of the places, the settlement account is
+never one, and the customer's cap still bounds the take.
+
 What the sweep does, in order:
 
 1. Claim the day's run for the line, before any money moves: the row is
@@ -298,17 +304,25 @@ What the sweep does, in order:
    tables knows the environment and returns nothing without it, and a query
    that silently sees no rows would read a customer's consent as a refusal
    to repay.
-3. Read the line's repayment account, and ask the ledger for its effective
-   rate and when that rate was confirmed.
-4. Discard the reading if the rate is stale, or the money is locked. The
-   service-bound repayment account is either a valid place to take from or
-   none.
-5. Take from that place until the day's outstanding draws are covered, the
-   balance is exhausted, or the customer's cap is reached, whichever comes
-   first.
-6. Post the amount taken as a `WITHDRAWAL` from the repayment account into
-   the line's funding account, record it as a repayment, and allocate it to
-   the draws it settles.
+3. Ask the ledger for the customer's repayment places, ranked lowest yield
+   first (`GET /v1/accounts/{id}/funding-places?order=least_yield_first&
+   include_target=true&max_rate_age_hours=...&shortfall=...`). The ledger owns
+   the rate rules: a place with an unknown or stale rate, a locked deposit
+   and an empty account are left out there, and the order is applied there
+   too; lending never re-orders and never infers a rate. `include_target` is
+   true because the line's repayment account is one of the customer's places;
+   the line's settlement account is never one (a draw leaves it and a
+   repayment enters it, so taking from it moves nothing).
+4. Take the lowest of the ceilings: the day's outstanding draws, what the
+   places hold in total, and the customer's cap.
+5. Plan the legs: the lowest-yielding place pays first, each giving at most
+   what it holds, until the take is covered.
+6. Post the legs as ONE ledger batch (`POST /v1/postings`): one `WITHDRAWAL`
+   per place into the line's funding account. The ledger applies the batch
+   atomically, so either every leg lands or none does.
+7. Record one repayment row per source place and its allocations, and close
+   the run, in one transaction. Each leg's allocation walks the outstanding
+   draws in order, so the sum of a repayment's allocations equals its amount.
 
 A line opens with its sweep settings copied from the deployment's catalog:
 each source starts enabled or disabled exactly as the catalog declares it,

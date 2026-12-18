@@ -860,28 +860,30 @@ async fn live_held(
         })
 }
 
-/// The effective rate of an account, as the ledger reads it: the rate its
-/// own accrual would apply now, and when that rate was confirmed.
-///
-/// The tier is resolved by the LEDGER and never here, so the rate a customer
-/// is paid and the rate a repayment is chosen by are one number. `None` for
-/// either field means the ledger reported none, which is not a rate of zero.
+/// One repayment place, as the ledger's funding-places read ranks it: an
+/// account the customer owns, what it can give now, and the rate it earns.
 #[derive(Debug, Clone)]
-pub(crate) struct RateReading {
-    pub rate: Option<Decimal>,
-    pub rate_confirmed_at: Option<chrono::DateTime<chrono::Utc>>,
+pub(crate) struct SweepPlace {
+    pub account_id: Uuid,
+    pub available: Decimal,
 }
 
-/// Read an account's effective rate from the ledger.
+/// Read the customer's repayment places from the ledger, ranked lowest yield
+/// first (BRD-18).
 ///
-/// Fail closed, like `live_held`: an unreachable ledger is an error, never a
-/// missing reading that a caller might mistake for a cheap place. A reading
-/// the ledger could not parse is likewise an error rather than `None`.
-pub(crate) async fn live_rate(
+/// The ledger owns the rate rules: a place whose rate is unknown or stale, a
+/// locked deposit and an empty account are left out there, and the order is
+/// applied there too. Lending never re-orders and never infers a rate.
+/// `include_target` is true because the line's repayment account is one of
+/// the customer's places.
+pub(crate) async fn live_sweep_places(
     state: &AppState,
     env_id: Uuid,
-    account_id: Uuid,
-) -> Result<RateReading, (StatusCode, String)> {
+    target_account: Uuid,
+    order: &str,
+    max_rate_age_hours: i64,
+    shortfall: Decimal,
+) -> Result<Vec<SweepPlace>, (StatusCode, String)> {
     let Some(http) = state.config.ledger_http.as_ref() else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
@@ -889,12 +891,14 @@ pub(crate) async fn live_rate(
         ));
     };
     let url = format!(
-        "{}/v1/accounts/{}/effective-rate",
+        "{}/v1/accounts/{}/funding-places?order={}&include_target=true&max_rate_age_hours={}&shortfall={}",
         state.config.sentin8_ledger_url.trim_end_matches('/'),
-        account_id
+        target_account,
+        order,
+        max_rate_age_hours,
+        shortfall
     );
     let request = http.get(&url);
-    // Pin the tenant explicitly: a workload transport carries none.
     let request = sentin8::middleware::attach_context_to(
         request,
         None,
@@ -908,146 +912,52 @@ pub(crate) async fn live_rate(
         Ok(Ok(resp)) => {
             return Err((
                 StatusCode::BAD_GATEWAY,
-                format!("ledger refused the effective-rate read: {}", resp.status()),
+                format!("ledger refused the funding places read: {}", resp.status()),
             ))
         }
         Ok(Err(e)) => {
             return Err((
                 StatusCode::BAD_GATEWAY,
-                format!("ledger unreachable for the effective rate: {e}"),
+                format!("ledger unreachable for the funding places: {e}"),
             ))
         }
         Err(_) => {
             return Err((
                 StatusCode::GATEWAY_TIMEOUT,
-                "ledger did not answer the effective rate in time".into(),
+                "ledger did not answer the funding places in time".into(),
             ))
         }
     };
     let parsed: serde_json::Value = body.json().await.map_err(|e| {
         (
             StatusCode::BAD_GATEWAY,
-            format!("ledger answer unreadable: {e}"),
+            format!("ledger funding-places answer unreadable: {e}"),
         )
     })?;
-    // `rate` is absent when the product carries no rate at all, which the
-    // ledger reports as absence and not as zero. A present rate that cannot
-    // be parsed is a malformed answer, not an absent rate.
-    let rate = match parsed.get("rate") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(v) => {
-            let s = v
-                .as_str()
-                .map(|s| s.to_string())
-                .or_else(|| Some(v.to_string()));
-            Some(
-                s.and_then(|s| rust_decimal::prelude::FromStr::from_str(&s).ok())
-                    .ok_or_else(|| {
-                        (
-                            StatusCode::BAD_GATEWAY,
-                            "ledger answer carried a rate that is not a number".to_string(),
-                        )
-                    })?,
-            )
-        }
-    };
-    let rate_confirmed_at = match parsed.get("rate_confirmed_at") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(v) => Some(
-            v.as_str()
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .map(|t| t.with_timezone(&chrono::Utc))
-                .ok_or_else(|| {
-                    (
-                        StatusCode::BAD_GATEWAY,
-                        "ledger answer carried a confirmed time that is not a timestamp"
-                            .to_string(),
-                    )
-                })?,
-        ),
-    };
-    Ok(RateReading {
-        rate,
-        rate_confirmed_at,
-    })
-}
-
-/// What an account can give up right now: its committed balance less its
-/// active holds, floored at zero - the ledger's own `available` figure.
-///
-/// For the sweep this is "what has arrived" in the repayment account: money
-/// the customer received and nothing else has claimed. It comes from the
-/// same availability read the certificate's held amount comes from, so the
-/// sweep and the certificate never disagree about what an account holds.
-pub(crate) async fn live_available(
-    state: &AppState,
-    env_id: Uuid,
-    account_id: Uuid,
-    denomination: &str,
-) -> Result<Decimal, (StatusCode, String)> {
-    let Some(http) = state.config.ledger_http.as_ref() else {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "lending ledger transport unavailable - workload certificate not minted".into(),
-        ));
-    };
-    let url = format!(
-        "{}/v1/accounts/{}/availability?denomination={}",
-        state.config.sentin8_ledger_url.trim_end_matches('/'),
-        account_id,
-        denomination
-    );
-    let request = http.get(&url);
-    // Pin the tenant explicitly: a workload transport carries none.
-    let request = sentin8::middleware::attach_context_to(
-        request,
-        None,
-        Some(&sentin8::middleware::TenantMarker {
-            env_id: Some(env_id.to_string()),
-            ..Default::default()
-        }),
-    );
-    let body = match tokio::time::timeout(std::time::Duration::from_secs(3), request.send()).await {
-        Ok(Ok(resp)) if resp.status().is_success() => resp,
-        Ok(Ok(resp)) => {
-            return Err((
-                StatusCode::BAD_GATEWAY,
-                format!("ledger refused the availability read: {}", resp.status()),
-            ))
-        }
-        Ok(Err(e)) => {
-            return Err((
-                StatusCode::BAD_GATEWAY,
-                format!("ledger unreachable for the available amount: {e}"),
-            ))
-        }
-        Err(_) => {
-            return Err((
-                StatusCode::GATEWAY_TIMEOUT,
-                "ledger did not answer the available amount in time".into(),
-            ))
-        }
-    };
-    let parsed: serde_json::Value = body.json().await.map_err(|e| {
-        (
-            StatusCode::BAD_GATEWAY,
-            format!("ledger answer unreadable: {e}"),
-        )
-    })?;
-    parsed
-        .get("available")
-        .and_then(|v| {
-            v.as_str()
-                .map(|s| s.to_string())
-                .or_else(|| Some(v.to_string()))
+    let places: Vec<SweepPlace> = parsed
+        .get("places")
+        .and_then(|p| p.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| {
+                    let account_id = p
+                        .get("account_id")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| Uuid::parse_str(s).ok())?;
+                    let available = p.get("available").and_then(|v| {
+                        v.as_str()
+                            .and_then(|s| s.parse::<Decimal>().ok())
+                            .or_else(|| v.as_f64().and_then(|f| Decimal::try_from(f).ok()))
+                    })?;
+                    Some(SweepPlace {
+                        account_id,
+                        available,
+                    })
+                })
+                .collect()
         })
-        .and_then(|s| rust_decimal::prelude::FromStr::from_str(&s).ok())
-        .ok_or_else(|| {
-            (
-                StatusCode::BAD_GATEWAY,
-                "ledger answer carried no available amount".to_string(),
-            )
-        })
+        .unwrap_or_default();
+    Ok(places)
 }
 
 /// What the ledger says an account is and the facts needed to validate a
@@ -3150,70 +3060,28 @@ async fn sweep_one_line(
     }
     let owed: Decimal = outstanding.iter().map(|(_, o)| *o).sum();
 
-    // 3. Read the repayment account's rate.
-    let source_account = repayment_account;
-    // The repayment account must never be the settlement account: a draw
-    // leaves it and a repayment enters it, so taking from it moves nothing.
-    if source_account == funding_account {
-        return close_run(
-            &state.pool,
-            env_id,
-            line_id,
-            today,
-            RUN_COMPLETED,
-            Decimal::ZERO,
-            "the repayment account is the settlement account".to_string(),
-        )
-        .await;
-    }
-    let rate = match live_rate(state, env_id, source_account).await {
-        Ok(r) => r,
-        Err((_, reason)) => {
-            return close_run(
-                &state.pool,
-                env_id,
-                line_id,
-                today,
-                RUN_FAILED,
-                Decimal::ZERO,
-                reason,
-            )
-            .await;
-        }
-    };
-    // A rate that was never confirmed, or not within the window, is
-    // unknown rather than cheap: the run takes nothing rather than take on
-    // yesterday's rate.
-    let (Some(_rate), Some(confirmed_at)) = (rate.rate, rate.rate_confirmed_at) else {
-        return close_run(
-            &state.pool,
-            env_id,
-            line_id,
-            today,
-            RUN_COMPLETED,
-            Decimal::ZERO,
-            "no confirmed rate for the repayment account".to_string(),
-        )
-        .await;
-    };
+    // 3. The repayment places, ranked by the ledger (BRD-18): a repayment is
+    //    taken from where the money earns the LEAST, so the best-yielding
+    //    money stays invested. The ledger owns the rate rules and the order;
+    //    the line's repayment account is one of the places (include_target)
+    //    and the settlement account never is: taking from the account a draw
+    //    leaves for the account it enters moves nothing.
     let stale_after = chrono::Duration::hours(SWEEP_RATE_STALE_AFTER_HOURS);
-    if chrono::Utc::now() - confirmed_at > stale_after {
-        return close_run(
-            &state.pool,
-            env_id,
-            line_id,
-            today,
-            RUN_COMPLETED,
-            Decimal::ZERO,
-            "the repayment account's rate is stale".to_string(),
-        )
-        .await;
-    }
-
-    // 4. What has arrived: the account's available balance, from the same
-    //    ledger read the certificate's held amount comes from.
-    let available = match live_available(state, env_id, source_account, denomination).await {
-        Ok(a) => a,
+    let ceiling = match consent.cap {
+        Some(cap) => owed.min(cap.max(Decimal::ZERO)),
+        None => owed,
+    };
+    let places = match live_sweep_places(
+        state,
+        env_id,
+        repayment_account,
+        "least_yield_first",
+        stale_after.num_hours(),
+        ceiling,
+    )
+    .await
+    {
+        Ok(p) => p,
         Err((_, reason)) => {
             return close_run(
                 &state.pool,
@@ -3227,14 +3095,32 @@ async fn sweep_one_line(
             .await;
         }
     };
+    // The places the ledger ranked, never the settlement account.
+    let places: Vec<SweepPlace> = places
+        .into_iter()
+        .filter(|p| p.account_id != funding_account)
+        .collect();
+    if places.is_empty() {
+        return close_run(
+            &state.pool,
+            env_id,
+            line_id,
+            today,
+            RUN_COMPLETED,
+            Decimal::ZERO,
+            "no repayment place has a confirmed rate and money available".to_string(),
+        )
+        .await;
+    }
+    let available: Decimal = places.iter().map(|p| p.available).sum();
 
-    // 5. Take the lowest of the ceilings, and say which one bound it.
+    // 4. Take the lowest of the ceilings, and say which one bound it.
     let take = crate::borrowing_base::sweep_take(owed, available, &consent);
     if take.amount <= Decimal::ZERO {
         let reason = match take.bounded_by {
             SweepCeiling::NotOptedIn => "the customer has not enabled a repayment source",
             SweepCeiling::NothingOwed => "nothing owed",
-            SweepCeiling::Balance => "nothing has arrived in the repayment account",
+            SweepCeiling::Balance => "nothing has arrived in a repayment place",
             SweepCeiling::Cap => "the customer's cap is zero",
             SweepCeiling::Debt => "nothing to take",
         };
@@ -3250,19 +3136,58 @@ async fn sweep_one_line(
         .await;
     }
 
-    // 6. Move the money, then record it. If the ledger refuses, nothing is
-    //    recorded: a repayment the ledger refused restored nothing.
+    // 5. Plan the legs: the lowest-yielding place pays first, each giving at
+    //    most what it holds, until the take is covered.
+    let mut remaining = take.amount;
+    let mut legs: Vec<(Uuid, Decimal)> = Vec::new();
+    for place in &places {
+        if remaining <= Decimal::ZERO {
+            break;
+        }
+        let give = place.available.min(remaining);
+        if give > Decimal::ZERO {
+            legs.push((place.account_id, give));
+            remaining -= give;
+        }
+    }
+    let moved: Decimal = legs.iter().map(|(_, a)| *a).sum();
+    if moved < take.amount {
+        // The places could not cover the take after all: repay what they can
+        // rather than posting a batch the ledger would refuse.
+        let take_moved = moved;
+        if take_moved <= Decimal::ZERO {
+            return close_run(
+                &state.pool,
+                env_id,
+                line_id,
+                today,
+                RUN_COMPLETED,
+                Decimal::ZERO,
+                "nothing has arrived in a repayment place".to_string(),
+            )
+            .await;
+        }
+    }
+
+    // 6. Move the money in ONE batch, then record it. If the ledger refuses,
+    //    nothing is recorded: a repayment the ledger refused restored nothing.
     let idempotency_key = format!("credit-sweep:{line_id}:{today}");
-    let posting = crate::handlers::post_to_ledger(
+    let ledger_legs: Vec<crate::handlers::LedgerLeg> = legs
+        .iter()
+        .map(|(account, amount)| crate::handlers::LedgerLeg {
+            instruction_type: "WITHDRAWAL".into(),
+            debit_account: *account,
+            credit_account: funding_account,
+            amount: *amount,
+            description: "credit line repayment".into(),
+        })
+        .collect();
+    let posting = crate::handlers::post_batch_to_ledger(
         state,
         &format!("lending-credit-sweep-{line_id}"),
         &idempotency_key,
-        "WITHDRAWAL",
-        source_account,
-        funding_account,
-        take.amount,
         denomination,
-        "credit line repayment",
+        ledger_legs,
     )
     .await;
     let posting_id = match posting {
@@ -3281,45 +3206,64 @@ async fn sweep_one_line(
         }
     };
 
-    // Record the repayment and its allocations, and close the run, in one
-    // transaction: a repayment is counted only once its evidence is written.
-    let allocations = crate::borrowing_base::allocate_repayment(&outstanding, take.amount);
+    // Record one repayment row per source place and its allocations, then
+    // close the run, in one transaction: a repayment is counted only once
+    // its evidence is written. The allocations walk the outstanding draws in
+    // order, so the sum of a repayment's allocations equals its amount.
+    let moved_total: Decimal = legs.iter().map(|(_, a)| *a).sum();
     let recorded = async {
         let mut tx = state.pool.begin().await.map_err(err_db)?;
         set_tenant_context(&mut tx, env_id).await;
-        let repayment_id: Uuid = sqlx::query_scalar(
-            r#"INSERT INTO credit_repayments
-                 (env_id, line_id, sweep_run_id, amount, denomination, source_account,
-                  destination_account, posting_id)
-               VALUES ($1, $2,
-                       (SELECT id FROM credit_sweep_runs WHERE line_id = $2 AND run_date = $3),
-                       $4, $5, $6, $7, $8)
-               RETURNING id"#,
-        )
-        .bind(env_id)
-        .bind(line_id)
-        .bind(today)
-        .bind(take.amount)
-        .bind(denomination)
-        .bind(source_account)
-        .bind(funding_account)
-        .bind(posting_id)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(err_db)?;
-        for allocation in &allocations {
-            sqlx::query(
-                r#"INSERT INTO credit_repayment_allocations
-                     (env_id, repayment_id, decision_id, amount)
-                   VALUES ($1, $2, $3, $4)"#,
+        let mut outstanding_left: Vec<(Uuid, Decimal)> = outstanding.clone();
+        for (source_account, amount) in &legs {
+            let repayment_id: Uuid = sqlx::query_scalar(
+                r#"INSERT INTO credit_repayments
+                     (env_id, line_id, sweep_run_id, amount, denomination, source_account,
+                      destination_account, posting_id)
+                   VALUES ($1, $2,
+                           (SELECT id FROM credit_sweep_runs WHERE line_id = $2 AND run_date = $3),
+                           $4, $5, $6, $7, $8)
+                   RETURNING id"#,
             )
             .bind(env_id)
-            .bind(repayment_id)
-            .bind(allocation.decision_id)
-            .bind(allocation.amount)
-            .execute(&mut *tx)
+            .bind(line_id)
+            .bind(today)
+            .bind(amount)
+            .bind(denomination)
+            .bind(source_account)
+            .bind(funding_account)
+            .bind(posting_id)
+            .fetch_one(&mut *tx)
             .await
             .map_err(err_db)?;
+            let allocations = crate::borrowing_base::allocate_repayment(&outstanding_left, *amount);
+            for allocation in &allocations {
+                sqlx::query(
+                    r#"INSERT INTO credit_repayment_allocations
+                         (env_id, repayment_id, decision_id, amount)
+                       VALUES ($1, $2, $3, $4)"#,
+                )
+                .bind(env_id)
+                .bind(repayment_id)
+                .bind(allocation.decision_id)
+                .bind(allocation.amount)
+                .execute(&mut *tx)
+                .await
+                .map_err(err_db)?;
+            }
+            // The next leg allocates against what this one did not settle.
+            outstanding_left = outstanding_left
+                .into_iter()
+                .map(|(decision_id, owed)| {
+                    let settled: Decimal = allocations
+                        .iter()
+                        .filter(|a| a.decision_id == decision_id)
+                        .map(|a| a.amount)
+                        .sum();
+                    (decision_id, (owed - settled).max(Decimal::ZERO))
+                })
+                .filter(|(_, owed)| *owed > Decimal::ZERO)
+                .collect();
         }
         sqlx::query(
             r#"UPDATE credit_sweep_runs
@@ -3328,9 +3272,9 @@ async fn sweep_one_line(
         )
         .bind(line_id)
         .bind(today)
-        .bind(take.amount)
+        .bind(moved_total)
         .bind(RUN_COMPLETED)
-        .bind("repaid from the repayment account")
+        .bind("repaid from the lowest-yielding place first")
         .bind(env_id)
         .execute(&mut *tx)
         .await
@@ -3342,10 +3286,11 @@ async fn sweep_one_line(
     match recorded {
         Ok(()) => SweepRunResult {
             line_id,
-            amount: take.amount,
+            amount: moved_total,
             status: RUN_COMPLETED.to_string(),
             detail: format!(
-                "repaid from the repayment account, bounded by {:?}",
+                "repaid from {} place(s), lowest yield first, bounded by {:?}",
+                legs.len(),
                 take.bounded_by
             ),
         },
