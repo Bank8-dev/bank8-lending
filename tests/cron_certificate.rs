@@ -86,3 +86,30 @@ fn the_workload_registry_is_boot_loaded_on_the_service_state() {
         "AppState carries the workload registry"
     );
 }
+
+#[test]
+fn every_lending_handler_route_accepts_the_workload_certificate() {
+    // TST-8: every route a service caller reaches uses the dual `verify`,
+    // never a bearer-only check. The authorization switch presents a workload
+    // certificate and no bearer token on every decision and hold call.
+    let mut offenders = Vec::new();
+    for entry in
+        std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/handlers")).unwrap()
+    {
+        let path = entry.unwrap().path();
+        if path.extension().map(|e| e != "rs").unwrap_or(true) {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        for (i, line) in text.lines().enumerate() {
+            if line.contains("verify_token(") && !line.contains("fn verify_token") {
+                offenders.push(format!("{}:{}: {}", path.display(), i + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "bearer-only call sites remain: {}",
+        offenders.join("; ")
+    );
+}

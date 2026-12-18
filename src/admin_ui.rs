@@ -41,7 +41,7 @@ pub async fn get_admin_ui(
     headers: HeaderMap,
     Path(page): Path<String>,
 ) -> Result<Json<AdminUiResponse>, (axum::http::StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -299,7 +299,7 @@ pub async fn admin_overview(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<AdminOverviewStats>, (axum::http::StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,

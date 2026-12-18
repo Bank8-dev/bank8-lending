@@ -200,7 +200,7 @@ pub async fn list_loan_products(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<LoanProductResponse>>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -237,7 +237,7 @@ pub async fn create_loan_product(
     headers: HeaderMap,
     Json(req): Json<CreateLoanProductRequest>,
 ) -> Result<Json<LoanProductResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -300,7 +300,7 @@ pub async fn create_loan_product_version(
     Path(product_id): Path<Uuid>,
     Json(req): Json<CreateLoanProductVersionRequest>,
 ) -> Result<Json<LoanProductVersionResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -501,7 +501,7 @@ pub async fn preview_schedule(
     headers: HeaderMap,
     Json(req): Json<SchedulePreviewRequest>,
 ) -> Result<Json<SchedulePreviewResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -674,7 +674,7 @@ pub async fn create_application(
     headers: HeaderMap,
     Json(req): Json<CreateApplicationRequest>,
 ) -> Result<Json<ApplicationResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -807,7 +807,7 @@ async fn decide(
     approve: bool,
     reason: Option<&str>,
 ) -> Result<Json<ApplicationResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -940,7 +940,7 @@ pub async fn open_loan(
     headers: HeaderMap,
     Json(req): Json<OpenLoanRequest>,
 ) -> Result<Json<LoanResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -1168,7 +1168,7 @@ pub async fn list_loans(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<LoanResponse>>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -1205,7 +1205,7 @@ pub async fn get_loan(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<LoanResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -1258,7 +1258,7 @@ pub async fn get_loan_schedule(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Vec<SchedulePeriodResponse>>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -1366,7 +1366,7 @@ pub async fn disburse_loan(
     Path(id): Path<Uuid>,
     Json(req): Json<DisburseRequest>,
 ) -> Result<Json<MovementAck>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -1606,7 +1606,7 @@ pub async fn repay_loan(
     Path(id): Path<Uuid>,
     Json(req): Json<RepayRequest>,
 ) -> Result<Json<MovementAck>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -2143,7 +2143,7 @@ pub async fn collections_queue(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<CollectionsEntry>>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -2196,7 +2196,7 @@ pub async fn get_loan_arrears(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<ArrearsResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -2335,7 +2335,7 @@ pub async fn reduce_commitment(
     Path(id): Path<Uuid>,
     Json(req): Json<ReduceCommitmentRequest>,
 ) -> Result<Json<LoanResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -2468,7 +2468,7 @@ pub async fn write_off_loan(
     Path(id): Path<Uuid>,
     Json(req): Json<WriteOffRequest>,
 ) -> Result<Json<MovementAck>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -2753,7 +2753,7 @@ pub async fn list_collateral(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Vec<CollateralResponse>>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -2795,7 +2795,7 @@ pub async fn create_collateral(
     Path(id): Path<Uuid>,
     Json(req): Json<CreateCollateralRequest>,
 ) -> Result<Json<CollateralResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -2922,7 +2922,7 @@ pub async fn refresh_collateral(
     Path((id, collateral_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<RefreshCollateralRequest>,
 ) -> Result<Json<CollateralResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -3053,7 +3053,7 @@ pub async fn register_lien(
     Path((id, collateral_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<LienRegistrationRequest>,
 ) -> Result<Json<CollateralResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -3187,7 +3187,7 @@ pub async fn get_coverage(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<CoverageResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -3294,7 +3294,7 @@ pub async fn create_rate_change(
     Path(id): Path<Uuid>,
     Json(req): Json<CreateRateChangeRequest>,
 ) -> Result<Json<RateChangeResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -3441,7 +3441,7 @@ pub async fn list_schedule_templates(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<ScheduleTemplateSummary>>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -3505,7 +3505,7 @@ pub async fn list_applications(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<LoanApplicationSummary>>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -3560,7 +3560,7 @@ pub async fn list_all_collateral(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<CollateralResponse>>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,

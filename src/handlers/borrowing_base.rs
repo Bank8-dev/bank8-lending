@@ -554,7 +554,7 @@ pub async fn list_lines(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<CreditLineResponse>>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -586,7 +586,7 @@ pub async fn get_line(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<CreditLineResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -630,7 +630,7 @@ pub async fn open_line(
     headers: HeaderMap,
     Json(req): Json<OpenLineRequest>,
 ) -> Result<Json<CreditLineResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -1343,7 +1343,7 @@ pub async fn get_certificate(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<CertificateResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -1401,7 +1401,7 @@ pub async fn recompute_certificate(
     Path(id): Path<Uuid>,
     Query(teq): Query<TargetEnvQuery>,
 ) -> Result<Json<CertificateResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -2244,7 +2244,7 @@ pub async fn list_sweeps(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Vec<SweepSettingResponse>>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -2295,7 +2295,7 @@ pub async fn get_repayment_status(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<RepaymentStatusResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -2361,7 +2361,7 @@ pub async fn update_sweep(
     Path((id, source)): Path<(Uuid, String)>,
     Json(req): Json<SweepSettingUpdate>,
 ) -> Result<Json<SweepSettingResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -2440,7 +2440,7 @@ pub async fn list_sweep_catalog(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<SweepCatalogEntry>>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -2497,7 +2497,7 @@ pub async fn replace_sweep_catalog(
     headers: HeaderMap,
     Json(req): Json<SweepCatalogReplace>,
 ) -> Result<Json<Vec<SweepCatalogEntry>>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -2564,7 +2564,7 @@ pub async fn list_draws(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<DrawResponse>>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -3405,7 +3405,7 @@ pub async fn land_reading(
     Query(teq): Query<TargetEnvQuery>,
     Json(req): Json<ValuationRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -3512,7 +3512,7 @@ pub async fn register_property_charge(
     Query(teq): Query<TargetEnvQuery>,
     Json(req): Json<CollateralChargeRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -3727,7 +3727,7 @@ pub async fn upsert_policy(
     Query(teq): Query<TargetEnvQuery>,
     Json(req): Json<UpsertPolicyRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -3800,7 +3800,7 @@ pub async fn activate_policy(
     Path(name): Path<String>,
     Query(teq): Query<TargetEnvQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
