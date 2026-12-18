@@ -3402,7 +3402,7 @@ pub async fn internal_schedule_run(
     headers: HeaderMap,
     Json(req): Json<ScheduleRunRequest>,
 ) -> Result<Json<ScheduleRunReply>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -3678,9 +3678,7 @@ pub fn validate_charge(
 pub fn charge_transition_legal(prior: &str, next: &str) -> bool {
     matches!(
         (prior.trim(), next.trim()),
-        ("not_applicable", "pending")
-            | ("pending", "registered")
-            | ("registered", "released")
+        ("not_applicable", "pending") | ("pending", "registered") | ("registered", "released")
     )
 }
 

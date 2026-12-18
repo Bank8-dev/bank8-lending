@@ -411,6 +411,12 @@ the day. A certificate reports when the next one is due (`next_as_of`,
 the day after its `as_of`), derived and not stored, so the first screen
 can say when the limit will next be recalculated.
 
+Both fires arrive with Sentin8:Cron's workload certificate and no bearer
+token (the TLS handshake IS the identity), so the internal schedule route
+authenticates through the bearer-first certificate fallback (`auth::verify`)
+and the `sentin8:cron` workload is granted the `bank8:lending:schedules:write`
+scope the route checks.
+
 **Money precision:** all amounts are `NUMERIC(28,10)`. Rounding is
 applied per period at generation time and the residual is absorbed by
 the final period, so the schedule closes exactly.

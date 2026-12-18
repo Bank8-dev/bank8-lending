@@ -88,6 +88,14 @@ const M2M_GRANTS: &[M2mGrant] = &[
         workload: "bank8-lending-tls",
         scopes: &["sentin8:sys:instances:read"],
     },
+    // The platform Cron workload fires the internal schedule routes (the
+    // nightly payback sweep and the nightly certificate) with its certificate
+    // and no bearer. Its grant carries the scope that route checks, the same
+    // pattern bank8-reporting uses for its filing-calendar due-check.
+    M2mGrant {
+        workload: "sentin8:cron",
+        scopes: &["bank8:lending:schedules:write"],
+    },
 ];
 
 const ADMIN_SCOPES: &[AdminScope] = &[
