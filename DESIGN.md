@@ -246,6 +246,29 @@ not assumed to be zero - a property reading with no encumbrance supplied
 counts as unencumbered, which is the same posture as a value with no
 confidence band (the reading is what the feed said).
 
+**Collateral readings from positions and prices (BRD-9).** A
+securities-backed line reads its collateral from a POSITION and a PRICE,
+never from a number a person typed. The feed reports the units held and
+what one unit is worth; `POST /v1/internal/collateral/position-readings`
+composes the reading (`position_feed::value_position`: value is units * price,
+rounded to cents) and lands one immutable reading per matching securities
+link, with a `readinglanded` event carrying its source. A negative unit
+count or a negative price is a feed defect and is refused (422), as is a
+position and a price for different instruments.
+
+**A reading is only as fresh as the OLDER of its two inputs.** The
+observation time the reading carries is `min(position.observed_at,
+price.observed_at)`, so a position counted at a stale price is a stale
+valuation and a price applied to a stale position is a stale valuation. The
+certificate's existing staleness rule then refuses a stale reading exactly as
+it refuses any other - it contributes zero, never the last value. A price
+alone cannot value a whole portfolio: a link whose `source_ref` is a bare
+scope (`portfolio:alice`) is skipped and reported, while a link that names
+the symbol directly (`AAPL`) or ends with it (`portfolio:alice:AAPL`) takes
+the reading. The symbol match is case-insensitive because a feed's casing is
+not a contract. A price of zero is a real market state and lands a worthless
+reading, not a refusal.
+
 **The registered charge.** A property reading backs a secured line
 only while the second charge that secures it is registered. The charge lives on
 the property's collateral link: `lien_registration` is

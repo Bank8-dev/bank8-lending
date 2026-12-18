@@ -1602,6 +1602,46 @@
         }
       }
     },
+    "/v1/internal/collateral/position-readings": {
+      "post": {
+        "tags": [
+          "collateral"
+        ],
+        "summary": "`POST /v1/internal/collateral/position-readings` - land readings from a\nposition and a price (BRD-9).",
+        "description": "The collateral feed's own surface: it presents a service token naming the\nenvironment and reports one position/price pair. The service composes the\nreading's value (units * price), keeps the OLDER observation time so a\nstale half makes the valuation stale, and lands one immutable reading per\nmatching securities link on the environment's lines. The certificate's\nstaleness rule then refuses a stale reading exactly as it refuses any\nother - the reading contributes zero, never the last value.\n\nThe symbol matches a link whose `source_ref` is the symbol itself or a\nscope that ends with it (`portfolio:alice:AAPL`); a bare scope\n(`portfolio:alice`) is skipped and reported, because one price cannot\nvalue a whole portfolio.",
+        "operationId": "land_position_reading",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PositionReadingRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Readings landed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PositionReadingReply"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "A feed defect: negative units or price, or mismatched instruments"
+          }
+        },
+        "security": [
+          {
+            "bank8:lending:credit:collateral:write": []
+          }
+        ]
+      }
+    },
     "/v1/internal/schedules/run": {
       "post": {
         "tags": [
@@ -4434,6 +4474,162 @@
           "would_deny": {
             "type": "boolean",
             "description": "Whether the shadow evaluation would deny."
+          }
+        }
+      },
+      "PositionReadingLanded": {
+        "type": "object",
+        "description": "One reading landed by a position/price feed.",
+        "required": [
+          "link_id",
+          "value",
+          "observed_at",
+          "source_ref"
+        ],
+        "properties": {
+          "link_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The collateral link the reading landed on."
+          },
+          "observed_at": {
+            "type": "string",
+            "description": "The observation time carried by the reading: the OLDER of the two\ninputs, so a stale half makes the valuation stale."
+          },
+          "source_ref": {
+            "type": "string",
+            "description": "The source reference the link names."
+          },
+          "value": {
+            "type": "string",
+            "description": "The reading's value (units * price, rounded to cents)."
+          }
+        }
+      },
+      "PositionReadingReply": {
+        "type": "object",
+        "description": "The reply of a position/price feed call.",
+        "required": [
+          "symbol",
+          "computed_value",
+          "observed_at",
+          "landed",
+          "skipped"
+        ],
+        "properties": {
+          "computed_value": {
+            "type": "string",
+            "description": "The units * price the pair is worth, as a decimal string."
+          },
+          "landed": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PositionReadingLanded"
+            },
+            "description": "Every reading the feed landed."
+          },
+          "observed_at": {
+            "type": "string",
+            "description": "The observation time the pair carries (the older input)."
+          },
+          "skipped": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "How many securities links the symbol matched but that were skipped for\na reason the caller should know (no line given for a bare match)."
+          },
+          "symbol": {
+            "type": "string",
+            "description": "What the feed reported for the pair."
+          }
+        }
+      },
+      "PositionReadingRequest": {
+        "type": "object",
+        "description": "A position snapshot and a price snapshot for the same instrument.\n\nA securities-backed line reads its collateral from these two facts, never\nfrom a number typed by a person: the feed reports what the customer holds\nand what one unit is worth, and the service composes the reading's value.",
+        "required": [
+          "position",
+          "price"
+        ],
+        "properties": {
+          "env_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The environment to land in. Omitted means the caller's own."
+          },
+          "line_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The line to land the reading on. Required when `link_id` is omitted."
+          },
+          "link_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The collateral link to land the reading on, when the caller knows it.\nOmitted, the service matches the symbol against the environment's\nsecurities links."
+          },
+          "position": {
+            "$ref": "#/components/schemas/PositionSnapshotBody",
+            "description": "The position: the instrument, the units held and when it was observed."
+          },
+          "price": {
+            "$ref": "#/components/schemas/PriceSnapshotBody",
+            "description": "The price: the instrument, the value of one unit and when it was\nobserved."
+          }
+        }
+      },
+      "PositionSnapshotBody": {
+        "type": "object",
+        "description": "The wire shape of a position snapshot.",
+        "required": [
+          "symbol",
+          "units",
+          "observed_at"
+        ],
+        "properties": {
+          "observed_at": {
+            "type": "string",
+            "description": "When the position was observed (RFC 3339)."
+          },
+          "symbol": {
+            "type": "string",
+            "description": "The instrument (the symbol)."
+          },
+          "units": {
+            "type": "string",
+            "description": "The units held, as a decimal string. Negative is a feed defect."
+          }
+        }
+      },
+      "PriceSnapshotBody": {
+        "type": "object",
+        "description": "The wire shape of a price snapshot.",
+        "required": [
+          "symbol",
+          "price",
+          "observed_at"
+        ],
+        "properties": {
+          "observed_at": {
+            "type": "string",
+            "description": "When the price was observed (RFC 3339)."
+          },
+          "price": {
+            "type": "string",
+            "description": "The value of one unit, as a decimal string. Negative is a feed defect."
+          },
+          "symbol": {
+            "type": "string",
+            "description": "The instrument (the symbol)."
           }
         }
       },

@@ -30,6 +30,8 @@ mod handlers;
 mod notices;
 mod openapi;
 #[allow(dead_code)]
+mod position_feed;
+#[allow(dead_code)]
 mod syndication;
 
 // The utoipa dump as a fn pointer for registration.rs.

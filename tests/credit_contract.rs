@@ -31,9 +31,10 @@ use bank8_lending_server::borrowing_base::{
     decide_authorization, ComputedCertificate, Decision, Tranche,
 };
 use bank8_lending_server::handlers::borrowing_base::{
-    charge_transition_legal, decide_for, tranches_for, validate_charge, validate_encumbrance,
-    validate_policy, validate_reading, AuthorisationRequest, CertificateResponse, LtvEntryBody,
-    LtvPolicyBody, OpenLineRequest, SweepSettingUpdate, ValuationRequest, GRACE_TRANCHE,
+    charge_transition_legal, compose_position_reading, decide_for, tranches_for, validate_charge,
+    validate_encumbrance, validate_policy, validate_reading, AuthorisationRequest,
+    CertificateResponse, LtvEntryBody, LtvPolicyBody, OpenLineRequest, PositionReadingRequest,
+    PositionSnapshotBody, PriceSnapshotBody, SweepSettingUpdate, ValuationRequest, GRACE_TRANCHE,
 };
 use rust_decimal::Decimal;
 use uuid::Uuid;
@@ -588,4 +589,81 @@ fn the_charge_state_machine_is_forward_only() {
     ] {
         assert!(!charge_transition_legal(a, b), "{a} -> {b} must be illegal");
     }
+}
+
+// ── Position readings from positions and prices (BRD-9) ────────────────────
+
+#[test]
+fn a_position_reading_values_units_times_price_and_carries_the_older_time() {
+    // The feed reports what the customer holds and what a unit is worth; the
+    // service composes the reading, never a typed figure.
+    let position = PositionSnapshotBody {
+        symbol: "AAPL".into(),
+        units: "100".into(),
+        observed_at: "2026-01-10T10:00:00Z".into(),
+    };
+    let price = PriceSnapshotBody {
+        symbol: "AAPL".into(),
+        price: "172.35".into(),
+        observed_at: "2026-01-09T16:00:00Z".into(),
+    };
+    let (value, observed) =
+        compose_position_reading(&position, &price).expect("a valid pair composes");
+    assert_eq!(value, dec("17235.00"));
+    // The price is older than the position, so the reading is stamped with
+    // the price's time: the pair is only as fresh as its weakest half.
+    assert_eq!(observed.to_rfc3339(), "2026-01-09T16:00:00+00:00");
+}
+
+#[test]
+fn a_position_reading_is_refused_on_a_feed_defect() {
+    let position = PositionSnapshotBody {
+        symbol: "AAPL".into(),
+        units: "-1".into(),
+        observed_at: "2026-01-10T10:00:00Z".into(),
+    };
+    let price = PriceSnapshotBody {
+        symbol: "AAPL".into(),
+        price: "172.35".into(),
+        observed_at: "2026-01-10T10:00:00Z".into(),
+    };
+    let (status, _) = compose_position_reading(&position, &price).expect_err("negative units");
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let position = PositionSnapshotBody {
+        symbol: "AAPL".into(),
+        units: "100".into(),
+        observed_at: "2026-01-10T10:00:00Z".into(),
+    };
+    let price = PriceSnapshotBody {
+        symbol: "MSFT".into(),
+        price: "410.00".into(),
+        observed_at: "2026-01-10T10:00:00Z".into(),
+    };
+    let (status, _) = compose_position_reading(&position, &price).expect_err("mismatched symbols");
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[test]
+fn a_position_reading_request_decodes_without_the_optional_line_or_link() {
+    // The feed names the symbol and the two snapshots; the line and the link
+    // are optional, and the environment defaults to the caller's own.
+    let json = serde_json::json!({
+        "position": {
+            "symbol": "AAPL",
+            "units": "100",
+            "observed_at": "2026-01-10T10:00:00Z"
+        },
+        "price": {
+            "symbol": "AAPL",
+            "price": "172.35",
+            "observed_at": "2026-01-10T10:00:00Z"
+        }
+    });
+    let req: PositionReadingRequest = serde_json::from_value(json)
+        .expect("a position/price pair without a line or link must decode");
+    assert_eq!(req.position.symbol, "AAPL");
+    assert!(req.line_id.is_none(), "line defaults to absent");
+    assert!(req.link_id.is_none(), "link defaults to absent");
+    assert!(req.env_id.is_none(), "env defaults to the caller's own");
 }

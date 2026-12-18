@@ -33,6 +33,7 @@ use crate::borrowing_base::{
     self, CollateralReading, ComputedCertificate, Decision, LtvEntry, LtvPolicy, SweepCeiling,
     Tranche,
 };
+use crate::position_feed::{self, PositionSnapshot, PriceSnapshot};
 
 use super::{set_tenant_context, AppState};
 use crate::errors::err_db;
@@ -4151,4 +4152,298 @@ async fn send_band_notice(
     if !ok {
         tracing::warn!(line_id = %line_id, "band notice: Post did not accept the customer notice - band change stands");
     }
+}
+
+// ── Collateral readings from positions and prices (BRD-9) ──────────────────
+
+/// A position snapshot and a price snapshot for the same instrument.
+///
+/// A securities-backed line reads its collateral from these two facts, never
+/// from a number typed by a person: the feed reports what the customer holds
+/// and what one unit is worth, and the service composes the reading's value.
+#[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
+pub struct PositionReadingRequest {
+    /// The position: the instrument, the units held and when it was observed.
+    pub position: PositionSnapshotBody,
+    /// The price: the instrument, the value of one unit and when it was
+    /// observed.
+    pub price: PriceSnapshotBody,
+    /// The collateral link to land the reading on, when the caller knows it.
+    /// Omitted, the service matches the symbol against the environment's
+    /// securities links.
+    #[serde(default)]
+    pub link_id: Option<Uuid>,
+    /// The line to land the reading on. Required when `link_id` is omitted.
+    #[serde(default)]
+    pub line_id: Option<Uuid>,
+    /// The environment to land in. Omitted means the caller's own.
+    #[serde(default)]
+    pub env_id: Option<Uuid>,
+}
+
+/// The wire shape of a position snapshot.
+#[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
+pub struct PositionSnapshotBody {
+    /// The instrument (the symbol).
+    pub symbol: String,
+    /// The units held, as a decimal string. Negative is a feed defect.
+    pub units: String,
+    /// When the position was observed (RFC 3339).
+    pub observed_at: String,
+}
+
+/// The wire shape of a price snapshot.
+#[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
+pub struct PriceSnapshotBody {
+    /// The instrument (the symbol).
+    pub symbol: String,
+    /// The value of one unit, as a decimal string. Negative is a feed defect.
+    pub price: String,
+    /// When the price was observed (RFC 3339).
+    pub observed_at: String,
+}
+
+/// One reading landed by a position/price feed.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct PositionReadingLanded {
+    /// The collateral link the reading landed on.
+    pub link_id: Uuid,
+    /// The reading's value (units * price, rounded to cents).
+    pub value: String,
+    /// The observation time carried by the reading: the OLDER of the two
+    /// inputs, so a stale half makes the valuation stale.
+    pub observed_at: String,
+    /// The source reference the link names.
+    pub source_ref: String,
+}
+
+/// The reply of a position/price feed call.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct PositionReadingReply {
+    /// What the feed reported for the pair.
+    pub symbol: String,
+    /// The units * price the pair is worth, as a decimal string.
+    pub computed_value: String,
+    /// The observation time the pair carries (the older input).
+    pub observed_at: String,
+    /// Every reading the feed landed.
+    pub landed: Vec<PositionReadingLanded>,
+    /// How many securities links the symbol matched but that were skipped for
+    /// a reason the caller should know (no line given for a bare match).
+    pub skipped: Vec<String>,
+}
+
+fn parse_decimal(value: &str, field: &str) -> Result<Decimal, (StatusCode, String)> {
+    value.trim().parse::<Decimal>().map_err(|_| {
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("{field} is not a decimal"),
+        )
+    })
+}
+
+fn parse_instant(
+    value: &str,
+    field: &str,
+) -> Result<chrono::DateTime<chrono::Utc>, (StatusCode, String)> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .map(|t| t.with_timezone(&chrono::Utc))
+        .map_err(|_| {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("{field} is not an RFC 3339 instant"),
+            )
+        })
+}
+
+/// Compose one reading from a position and a price (the pure step).
+///
+/// Exposed so the composition is asserted in `credit_contract.rs` without
+/// going through the handler's SQL.
+pub fn compose_position_reading(
+    position: &PositionSnapshotBody,
+    price: &PriceSnapshotBody,
+) -> Result<(Decimal, chrono::DateTime<chrono::Utc>), (StatusCode, String)> {
+    let units = parse_decimal(&position.units, "position.units")?;
+    let unit_price = parse_decimal(&price.price, "price.price")?;
+    let position_at = parse_instant(&position.observed_at, "position.observed_at")?;
+    let price_at = parse_instant(&price.observed_at, "price.observed_at")?;
+    let valuation = position_feed::value_position(
+        &PositionSnapshot {
+            symbol: position.symbol.clone(),
+            units,
+            observed_at: position_at,
+        },
+        &PriceSnapshot {
+            symbol: price.symbol.clone(),
+            price: unit_price,
+            observed_at: price_at,
+        },
+    )
+    .map_err(|refusal| {
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            refusal.message().to_string(),
+        )
+    })?;
+    validate_reading(valuation.value)?;
+    Ok((valuation.value, valuation.observed_at))
+}
+
+/// `POST /v1/internal/collateral/position-readings` - land readings from a
+/// position and a price (BRD-9).
+///
+/// The collateral feed's own surface: it presents a service token naming the
+/// environment and reports one position/price pair. The service composes the
+/// reading's value (units * price), keeps the OLDER observation time so a
+/// stale half makes the valuation stale, and lands one immutable reading per
+/// matching securities link on the environment's lines. The certificate's
+/// staleness rule then refuses a stale reading exactly as it refuses any
+/// other - the reading contributes zero, never the last value.
+///
+/// The symbol matches a link whose `source_ref` is the symbol itself or a
+/// scope that ends with it (`portfolio:alice:AAPL`); a bare scope
+/// (`portfolio:alice`) is skipped and reported, because one price cannot
+/// value a whole portfolio.
+#[utoipa::path(
+    post,
+    path = "/v1/internal/collateral/position-readings",
+    request_body = PositionReadingRequest,
+    responses(
+        (status = 200, description = "Readings landed", body = PositionReadingReply),
+        (status = 422, description = "A feed defect: negative units or price, or mismatched instruments"),
+    ),
+    security(("bank8:lending:credit:collateral:write" = [])),
+    tag = "collateral",
+)]
+pub async fn land_position_reading(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<PositionReadingRequest>,
+) -> Result<Json<PositionReadingReply>, (StatusCode, String)> {
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:lending:credit:collateral:write"),
+    )
+    .await?;
+    let env_id = req.env_id.unwrap_or_else(|| a.env_id());
+    let (computed_value, observed_at) = compose_position_reading(&req.position, &req.price)?;
+    let symbol = req.position.symbol.trim().to_string();
+
+    let mut tx = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut tx, env_id).await;
+
+    // The links to land on: the named link (validated to be a securities link
+    // on this environment) or every securities link whose reference names the
+    // symbol.
+    let links: Vec<(Uuid, Uuid, String)> = if let Some(link_id) = req.link_id {
+        sqlx::query_as(
+            r#"SELECT id, line_id, source_ref
+                 FROM credit_collateral_links
+                WHERE id = $1 AND env_id = $2 AND source_kind = 'securities'"#,
+        )
+        .bind(link_id)
+        .bind(env_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(err_db)?
+    } else {
+        let candidates: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+            r#"SELECT id, line_id, source_ref
+                 FROM credit_collateral_links
+                WHERE env_id = $1 AND source_kind = 'securities'
+                  AND ($2::uuid IS NULL OR line_id = $2)"#,
+        )
+        .bind(env_id)
+        .bind(req.line_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(err_db)?;
+        candidates
+            .into_iter()
+            .filter(|(_, _, source_ref)| position_feed::link_matches_symbol(source_ref, &symbol))
+            .collect()
+    };
+    if links.is_empty() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("no securities collateral link matches {symbol}"),
+        ));
+    }
+
+    let mut landed = Vec::with_capacity(links.len());
+    let mut skipped = Vec::new();
+    for (link_id, line_id, source_ref) in links {
+        let reading = sqlx::query(
+            r#"INSERT INTO credit_collateral_valuations
+                 (env_id, link_id, value, confidence_low, encumbrance, observed_at)
+               VALUES ($1, $2, $3, NULL, 0, $4)
+               RETURNING id"#,
+        )
+        .bind(env_id)
+        .bind(link_id)
+        .bind(computed_value)
+        .bind(observed_at)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(err_db)?;
+        let reading_id: Uuid = reading.get("id");
+        sentin8::bus::outbox::insert_outbox_row(
+            &mut *tx,
+            env_id,
+            "credit",
+            "bank8:lending:credit:collateral:readinglanded",
+            &serde_json::json!({
+                "line_id": line_id,
+                "link_id": link_id,
+                "reading_id": reading_id,
+                "source": "position-feed",
+                "symbol": symbol,
+                "value": computed_value.to_string(),
+                "observed_at": observed_at.to_rfc3339(),
+            }),
+        )
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("outbox insert failed: {e}"),
+            )
+        })?;
+        landed.push(PositionReadingLanded {
+            link_id,
+            value: computed_value.to_string(),
+            observed_at: observed_at.to_rfc3339(),
+            source_ref,
+        });
+    }
+    // A scope link that does not name the symbol is reported rather than
+    // silently ignored: the caller learns a price alone cannot value a scope.
+    if let Some(line_id) = req.line_id {
+        let scopes: Vec<String> = sqlx::query_scalar(
+            r#"SELECT source_ref FROM credit_collateral_links
+                WHERE env_id = $1 AND line_id = $2 AND source_kind = 'securities'"#,
+        )
+        .bind(env_id)
+        .bind(line_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(err_db)?;
+        for scope in scopes {
+            if !position_feed::link_matches_symbol(&scope, &symbol) {
+                skipped.push(scope);
+            }
+        }
+    }
+    tx.commit().await.map_err(err_db)?;
+    Ok(Json(PositionReadingReply {
+        symbol,
+        computed_value: computed_value.to_string(),
+        observed_at: observed_at.to_rfc3339(),
+        landed,
+        skipped,
+    }))
 }

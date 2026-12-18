@@ -105,6 +105,12 @@ graph TD
 - `Allocation` - how a repayment split across penalty, fee, interest,
   and principal - persisted so the split is explainable afterwards.
 - `DelinquencyState` / `DelinquencyAction` - ageing state and pause.
+- `PositionSnapshot` / `PriceSnapshot` - what a securities line reads its
+  collateral from (BRD-9): the units held and what one unit is worth, composed
+  into a reading by `position_feed::value_position`. The reading carries the
+  OLDER of the two observation times, so a stale price or a stale position
+  makes the valuation stale and the certificate refuses it as it refuses any
+  other stale reading.
 
 ## Rationale, Trade-offs, and Alternatives
 
