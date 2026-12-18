@@ -13,6 +13,7 @@ pub mod domain;
 pub mod errors;
 pub mod event_consumer;
 pub mod handlers;
+pub mod notices;
 pub mod openapi;
 pub mod syndication;
 

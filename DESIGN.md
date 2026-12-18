@@ -258,6 +258,30 @@ reading. The charge is registered through
 `POST /v1/credit-lines/{id}/charge`; it is the property analogue of the
 per-loan `POST /v1/loans/{id}/collateral/{collateral_id}/lien` route.
 
+**Band changes and the notice.** A band change on a credit line is
+history, never a mutable current state: `credit_line_adjustments` records
+one row per transition with the band (`warning`, `restriction`,
+`margin_call`, `freeze`, `lifted`), the reason in the customer's words and
+the cure period the band carries. An operator records a transition through
+`POST /v1/credit-lines/{id}/adjustments`, which emits the event and, once,
+announces the change to the customer.
+
+The announcement is a Sentin8:Post message addressed to the customer's
+auth user - the same inbox the app already reads, never a second inbox.
+The recipient is resolved through the ledger's public customer read: the
+line carries the customer id by value, the read answers the auth user and
+the email. The lending workload presents its certificate to Post
+(`sentin8:post:write`), and the body carries the env. The notice is bounded
+and never fatal: the transition is recorded and committed before it runs,
+so a Post outage or a missing recipient leaves the record standing and
+skips the notice. A repeat of the same (line, band, reason) is the
+recorded transition and sends no second notice.
+
+The wording is plain: what the band means for the customer, why the change
+happened and how long they have to cure it. No internal band tokens, no
+account numbers. The same contract as the decision and capture notices in
+Bank8:Payments, so a customer reads one voice.
+
 **The sweep chooses by yield.** Money moves by one rule in two
 directions: idle money sits where it earns the most, and a repayment is
 taken from where it earns the least, so the best-yielding money stays
@@ -461,6 +485,7 @@ amortizes once and the availability stays consumed.
 | Borrowing base: sweeps | `GET /v1/credit-lines/{id}/sweeps`, `PUT …/{id}/sweeps/{source}`, `GET …/{id}/repayment-status` (latest customer-safe outcome) | `bank8:lending:credit:sweeps:read` / `:write` | `credit:sweep:{completed,skipped}` |
 | Borrowing base: draws | `GET /v1/draws` | `bank8:lending:credit:draws:read` | `credit:draw:posted` |
 | Borrowing base: feeds | `POST /v1/credit-lines/{id}/readings`, `PUT /v1/ltv-policies/{name}` | `bank8:lending:credit:collateral:write` / `bank8:lending:credit:policies:write` | `credit:reading:landed` |
+| Borrowing base: bands | `POST /v1/credit-lines/{id}/adjustments` (record a band transition and tell the customer) | `bank8:lending:credit:adjustments:write` | `credit:line:bandchanged` |
 | Admin/SDUI | `GET /v1/admin/ui/{page}`, `GET /v1/admin/overview` | `bank8:lending:admin` | - |
 
 **Schedule preview contract** (writes nothing; journaled like

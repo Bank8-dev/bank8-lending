@@ -91,6 +91,31 @@ pub struct SweepSettingResponse {
     pub cap: Option<Decimal>,
 }
 
+/// A band change on a credit line: the body of
+/// `POST /v1/credit-lines/{id}/adjustments`.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct BandChangeRequest {
+    /// `warning`, `restriction`, `margin_call`, `freeze` or `lifted`.
+    pub band: String,
+    /// The reason in the customer's words - it is quoted in the notice.
+    pub reason: String,
+    /// Calendar days the customer has to cure before the next step.
+    #[serde(default)]
+    pub notice_days: Option<i32>,
+}
+
+/// One recorded band change as the API returns it.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct BandChangeResponse {
+    pub id: Uuid,
+    pub line_id: Uuid,
+    pub band: String,
+    pub reason: String,
+    pub notice_days: Option<i32>,
+    /// Whether this call recorded the transition (false for a repeat).
+    pub recorded: bool,
+}
+
 /// A safe, customer-visible summary of the latest scheduled repayment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -3864,4 +3889,266 @@ pub async fn activate_policy(
         "name": name.trim(),
         "status": "active",
     })))
+}
+
+// ── Band changes ────────────────────────────────────────────────────────────
+
+/// The bands a line may move through, each a transition recorded as history
+/// (never a mutable current state).
+fn band_is_known(band: &str) -> bool {
+    matches!(
+        band,
+        "warning" | "restriction" | "margin_call" | "freeze" | "lifted"
+    )
+}
+
+/// `POST /v1/credit-lines/{id}/adjustments` - record a band change on a credit
+/// line and tell the customer.
+///
+/// A band change is history, never a mutable current state: each transition is
+/// its own row with the reason the customer reads and the cure period they
+/// have. A repeat of the SAME (line, band, reason) is the recorded transition,
+/// not a second one - and sends no second notice. A change the operator
+/// records announces itself to the customer in plain words through the
+/// messages page they already read; the notice is bounded and never fatal, the
+/// transition stands whether or not Post is reachable.
+#[utoipa::path(
+    post,
+    path = "/v1/credit-lines/{id}/adjustments",
+    params(("id" = Uuid, Path, description = "The credit line")),
+    request_body = BandChangeRequest,
+    responses(
+        (status = 200, body = BandChangeResponse),
+        (status = 404, description = "Credit line not found"),
+        (status = 422, description = "Unknown band or missing reason"),
+    ),
+    security(("bank8:lending:credit:adjustments:write" = [])),
+    tag = "lines",
+)]
+pub async fn record_band_change(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(teq): Query<TargetEnvQuery>,
+    Json(req): Json<BandChangeRequest>,
+) -> Result<Json<BandChangeResponse>, (StatusCode, String)> {
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:lending:credit:adjustments:write"),
+    )
+    .await?;
+    let band = req.band.trim();
+    if !band_is_known(band) {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("unknown band '{band}'"),
+        ));
+    }
+    let reason = req.reason.trim();
+    if reason.is_empty() {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "reason is required for a band change".into(),
+        ));
+    }
+    if req.notice_days.is_some_and(|d| d < 0) {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "notice_days must not be negative".into(),
+        ));
+    }
+    let env_id = resolve_target_env(&a, &teq).await?;
+    let mut tx = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut tx, env_id).await;
+    owned_line(&mut tx, &a, id, env_id).await?;
+
+    // The transition is recorded once per (line, band, reason). A repeat finds
+    // the recorded row and is answered as such: no second event, no second
+    // notice.
+    let inserted = sqlx::query(
+        r#"INSERT INTO credit_line_adjustments (env_id, line_id, band, reason, notice_days)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (line_id, band, reason) DO NOTHING
+           RETURNING id, band, reason, notice_days"#,
+    )
+    .bind(env_id)
+    .bind(id)
+    .bind(band)
+    .bind(reason)
+    .bind(req.notice_days)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(err_db)?;
+
+    let (adjustment_id, recorded) = match inserted {
+        Some(row) => (row.get::<Uuid, _>("id"), true),
+        None => {
+            let existing: Uuid = sqlx::query_scalar(
+                r#"SELECT id FROM credit_line_adjustments
+                    WHERE line_id = $1 AND band = $2 AND reason = $3"#,
+            )
+            .bind(id)
+            .bind(band)
+            .bind(reason)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(err_db)?;
+            (existing, false)
+        }
+    };
+
+    if recorded {
+        sentin8::bus::outbox::insert_outbox_row(
+            &mut *tx,
+            env_id,
+            "lending",
+            "bank8:lending:credit:line:bandchanged",
+            &serde_json::json!({
+                "line_id": id,
+                "adjustment_id": adjustment_id,
+                "band": band,
+                "reason": reason,
+                "notice_days": req.notice_days,
+            }),
+        )
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("outbox insert failed: {e}"),
+            )
+        })?;
+    }
+    tx.commit().await.map_err(err_db)?;
+
+    // BRD-13: tell the customer, in plain words, what the band means, why it
+    // changed and how long they have. Bounded and never fatal - the transition
+    // is recorded and stands.
+    if recorded {
+        let (subject, body) = crate::notices::band_change_notice(band, reason, req.notice_days);
+        send_band_notice(&state, env_id, id, &subject, &body).await;
+    }
+
+    Ok(Json(BandChangeResponse {
+        id: adjustment_id,
+        line_id: id,
+        band: band.to_string(),
+        reason: reason.to_string(),
+        notice_days: req.notice_days,
+        recorded,
+    }))
+}
+
+/// Send the customer the notice of a band change (BRD-13).
+///
+/// The recipient is the line's customer: the line carries the ledger customer
+/// id, and the ledger's public customer read resolves that to the auth user
+/// and email the notice addresses. The read and the send are bounded; a
+/// missing transport, an unreachable ledger or a refused notice is logged and
+/// skipped - the recorded band change stands.
+async fn send_band_notice(
+    state: &AppState,
+    env_id: Uuid,
+    line_id: Uuid,
+    subject: &str,
+    body: &str,
+) {
+    let Some(http) = state.config.ledger_http.as_ref() else {
+        return;
+    };
+    if state.config.sentin8_post_url.trim().is_empty() {
+        return;
+    }
+    // The line's customer id - the ledger's customer identity by value.
+    let customer_id: Option<Uuid> = {
+        let mut tx = match state.pool.begin().await {
+            Ok(tx) => tx,
+            Err(e) => {
+                tracing::debug!(error = %e, "band notice: pool begin failed - skipped");
+                return;
+            }
+        };
+        let _ = sqlx::query(
+            "SELECT sentin8_set_tenant_context($1, NULL, NULL, NULL, false, false, false, NULL, 'lending')",
+        )
+        .bind(env_id)
+        .execute(&mut *tx)
+        .await;
+        let row: Option<Uuid> = sqlx::query_scalar(
+            "SELECT customer_id FROM credit_lines WHERE id = $1 AND env_id = $2",
+        )
+        .bind(line_id)
+        .bind(env_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .unwrap_or(None);
+        let _ = tx.commit().await;
+        row
+    };
+    let Some(customer_id) = customer_id else {
+        return;
+    };
+
+    // The ledger's public customer read: the recipient by auth user, the
+    // email as the fallback address.
+    let url = format!(
+        "{}/v1/customers/{}",
+        state.config.sentin8_ledger_url.trim_end_matches('/'),
+        customer_id
+    );
+    let request = http.get(&url);
+    let request = sentin8::middleware::attach_context_to(
+        request,
+        None,
+        Some(&sentin8::middleware::TenantMarker {
+            env_id: Some(env_id.to_string()),
+            ..Default::default()
+        }),
+    );
+    let recipient: Option<(Option<Uuid>, Option<String>)> =
+        match tokio::time::timeout(std::time::Duration::from_millis(500), request.send()).await {
+            Ok(Ok(resp)) if resp.status().is_success() => {
+                match resp.json::<serde_json::Value>().await {
+                    Ok(v) => Some((
+                        v.get("sentin8_auth_user_id")
+                            .and_then(|s| s.as_str())
+                            .and_then(|s| Uuid::parse_str(s).ok()),
+                        v.get("resolved_email")
+                            .or_else(|| v.get("email"))
+                            .and_then(|s| s.as_str())
+                            .map(str::to_string),
+                    )),
+                    Err(e) => {
+                        tracing::debug!(error = %e, "band notice: customer read did not decode");
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+    let (recipient_user_id, recipient_email) = recipient.unwrap_or((None, None));
+    if recipient_user_id.is_none() && recipient_email.as_deref().unwrap_or("").is_empty() {
+        tracing::debug!(line_id = %line_id, "band notice: customer has no reachable recipient - skipped");
+        return;
+    }
+
+    let Some(notice_http) = state.config.ledger_http.as_ref() else {
+        return;
+    };
+    let ok = crate::notices::send_notice(
+        notice_http,
+        &state.config.sentin8_post_url,
+        env_id,
+        recipient_user_id,
+        recipient_email.as_deref(),
+        subject,
+        body,
+    )
+    .await;
+    if !ok {
+        tracing::warn!(line_id = %line_id, "band notice: Post did not accept the customer notice - band change stands");
+    }
 }

@@ -70,6 +70,7 @@ use crate::handlers;
         handlers::borrowing_base::list_draws,
         handlers::borrowing_base::land_reading,
         handlers::borrowing_base::register_property_charge,
+        handlers::borrowing_base::record_band_change,
         handlers::borrowing_base::upsert_policy,
         handlers::borrowing_base::activate_policy,
         handlers::create_collateral,

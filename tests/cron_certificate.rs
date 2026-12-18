@@ -113,3 +113,92 @@ fn every_lending_handler_route_accepts_the_workload_certificate() {
         offenders.join("; ")
     );
 }
+
+#[test]
+fn a_band_change_is_recorded_once_and_announced_to_the_customer() {
+    // BRD-13: a band change is history on the line and is announced, once, in
+    // plain words, through the messages page the customer already reads.
+    let text = src("src/handlers/borrowing_base.rs");
+    let start = text
+        .find("pub async fn record_band_change(")
+        .expect("the band-change handler");
+    let rest = &text[start..];
+    let end = rest
+        .find("\n/// Send the customer the notice")
+        .unwrap_or(rest.len());
+    let body = &rest[..end];
+    assert!(
+        body.contains("INSERT INTO credit_line_adjustments"),
+        "the transition is recorded as history"
+    );
+    assert!(
+        body.contains("ON CONFLICT (line_id, band, reason) DO NOTHING"),
+        "a repeat of the same transition is not a second one"
+    );
+    assert!(
+        body.contains("if recorded {") && body.contains("crate::notices::band_change_notice"),
+        "the notice is sent only for a transition this call recorded"
+    );
+    assert!(
+        body.contains("bank8:lending:credit:line:bandchanged"),
+        "the transition emits its event on the same transaction"
+    );
+
+    let notices = src("src/notices.rs");
+    assert!(
+        notices.contains("pub fn band_change_notice(")
+            && notices.contains("pub async fn send_notice("),
+        "the band-change wording and the send exist"
+    );
+    assert!(
+        notices.contains("NOTICE_BUDGET") && notices.contains("tokio::time::timeout"),
+        "the notice is bounded"
+    );
+    assert!(
+        notices.contains("if post_url.trim().is_empty()") && notices.contains("_ => false"),
+        "a refused or unconfigured notice is never fatal"
+    );
+
+    let server = src("src/server.rs");
+    assert!(
+        server.contains("/v1/credit-lines/{id}/adjustments"),
+        "the band-change route is served"
+    );
+}
+
+#[test]
+fn the_band_change_notice_reads_the_customer_and_presents_the_lending_workload() {
+    let reg = src("src/registration.rs");
+    let start = reg
+        .find("workload: \"bank8:lending\"")
+        .expect("the lending workload");
+    let rest = &reg[start..];
+    let end = rest.find("M2mGrant {").unwrap_or(rest.len());
+    assert!(
+        rest[..end].contains("\"sentin8:post:write\""),
+        "the lending certificate may send the notice to Post"
+    );
+    assert!(
+        reg.contains("scope: \"bank8:lending:credit:adjustments:write\""),
+        "the operator scope for a band change is declared"
+    );
+
+    let text = src("src/handlers/borrowing_base.rs");
+    let start = text
+        .find("async fn send_band_notice(")
+        .expect("the band notice sender");
+    let rest = &text[start..];
+    let body = &rest[..rest.len()];
+    assert!(
+        body.contains("/v1/customers/"),
+        "the recipient is resolved through the ledger's public customer read"
+    );
+    assert!(
+        body.contains("sentin8_auth_user_id"),
+        "the notice addresses the customer's auth user"
+    );
+    assert!(
+        body.contains("crate::notices::send_notice("),
+        "the resolved recipient is handed to the Post send"
+    );
+}

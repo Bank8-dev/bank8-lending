@@ -56,6 +56,7 @@ const HANDLER_ACTIONS: &[&str] = &[
     "bank8:lending:credit:collateral:write",
     "bank8:lending:credit:policies:read",
     "bank8:lending:credit:policies:write",
+    "bank8:lending:credit:adjustments:write",
 ];
 
 #[test]

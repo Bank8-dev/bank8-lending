@@ -1168,6 +1168,61 @@
         ]
       }
     },
+    "/v1/credit-lines/{id}/adjustments": {
+      "post": {
+        "tags": [
+          "lines"
+        ],
+        "summary": "`POST /v1/credit-lines/{id}/adjustments` - record a band change on a credit\nline and tell the customer.",
+        "description": "A band change is history, never a mutable current state: each transition is\nits own row with the reason the customer reads and the cure period they\nhave. A repeat of the SAME (line, band, reason) is the recorded transition,\nnot a second one - and sends no second notice. A change the operator\nrecords announces itself to the customer in plain words through the\nmessages page they already read; the notice is bounded and never fatal, the\ntransition stands whether or not Post is reachable.",
+        "operationId": "record_band_change",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The credit line",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BandChangeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BandChangeResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Credit line not found"
+          },
+          "422": {
+            "description": "Unknown band or missing reason"
+          }
+        },
+        "security": [
+          {
+            "bank8:lending:credit:adjustments:write": []
+          }
+        ]
+      }
+    },
     "/v1/credit-lines/{id}/certificate": {
       "get": {
         "tags": [
@@ -1215,7 +1270,7 @@
           "collateral"
         ],
         "summary": "`POST /v1/credit-lines/{id}/charge` - register or release the charge on\na property collateral link.",
-        "description": "The second charge is what secures an Equity line. A property reading\ncontributes to the certificate only while the charge is `registered`; a\n`pending`, `released` or `not_applicable` charge contributes zero. The\nstate machine is forward-only: `not_applicable -> pending -> registered\n-> released`.",
+        "description": "The second charge is what secures a property-backed line. A property reading\ncontributes to the certificate only while the charge is `registered`; a\n`pending`, `released` or `not_applicable` charge contributes zero. The\nstate machine is forward-only: `not_applicable -> pending -> registered\n-> released`.",
         "operationId": "register_property_charge",
         "parameters": [
           {
@@ -2980,6 +3035,70 @@
           }
         }
       },
+      "BandChangeRequest": {
+        "type": "object",
+        "description": "A band change on a credit line: the body of\n`POST /v1/credit-lines/{id}/adjustments`.",
+        "required": [
+          "band",
+          "reason"
+        ],
+        "properties": {
+          "band": {
+            "type": "string",
+            "description": "`warning`, `restriction`, `margin_call`, `freeze` or `lifted`."
+          },
+          "notice_days": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Calendar days the customer has to cure before the next step."
+          },
+          "reason": {
+            "type": "string",
+            "description": "The reason in the customer's words - it is quoted in the notice."
+          }
+        }
+      },
+      "BandChangeResponse": {
+        "type": "object",
+        "description": "One recorded band change as the API returns it.",
+        "required": [
+          "id",
+          "line_id",
+          "band",
+          "reason",
+          "recorded"
+        ],
+        "properties": {
+          "band": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "line_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "notice_days": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "recorded": {
+            "type": "boolean",
+            "description": "Whether this call recorded the transition (false for a repeat)."
+          }
+        }
+      },
       "ButtonType": {
         "type": "string",
         "description": "Button visual style.",
@@ -3109,7 +3228,7 @@
       },
       "CollateralChargeRequest": {
         "type": "object",
-        "description": "Register, release or mark pending the charge (lien) on a property\ncollateral link. A property reading backs an Equity line only while its\ncharge is `registered`.",
+        "description": "Register, release or mark pending the charge (lien) on a property\ncollateral link. A property reading backs a line only while its\ncharge is `registered`.",
         "required": [
           "lien_registration"
         ],

@@ -40,6 +40,9 @@ pub struct LendingConfig {
     pub sentin8_bus_url: String,
     /// Flow base URL - origination/disbursement/restructure workflows.
     pub sentin8_flow_url: String,
+    /// Sentin8:Post base URL - the band-change customer notice (BRD-13) lands
+    /// in the same inbox the app reads. Derived from the deployment domain.
+    pub sentin8_post_url: String,
     /// Bus stream families the cycle worker consumes.
     pub consume_families: Vec<String>,
     /// Default currency scale for schedule rounding (2 for most currencies).
@@ -86,6 +89,8 @@ impl LendingConfig {
             sentin8_bus_url: env::var("SENTIN8_BUS_URL").unwrap_or_else(|_| cfg.sentin8_bus_url()),
             sentin8_flow_url: env::var("SENTIN8_FLOW_URL")
                 .unwrap_or_else(|_| "https://sentin8-flow".into()),
+            sentin8_post_url: env::var("SENTIN8_POST_URL")
+                .unwrap_or_else(|_| cfg.sentin8_post_url()),
             consume_families: env::var("BANK8_LENDING_CONSUME_FAMILIES")
                 .map(|s| {
                     s.split(',')

@@ -26,6 +26,8 @@ mod errors;
 #[allow(dead_code)]
 mod event_consumer;
 mod handlers;
+#[allow(dead_code)]
+mod notices;
 mod openapi;
 #[allow(dead_code)]
 mod syndication;
