@@ -328,7 +328,7 @@ async fn a_customer_lists_only_their_own_draws() {
                 .bind(env_id)
                 .bind(serde_json::json!({
                     "decision_id": decision.to_string(),
-                    "merchant": "Loon8 test merchant",
+                    "merchant": "Test merchant",
                 }))
                 .execute(&mut *conn)
                 .await
