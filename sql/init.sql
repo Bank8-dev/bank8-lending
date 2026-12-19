@@ -451,6 +451,17 @@ CREATE TABLE IF NOT EXISTS lending.credit_lines (
 CREATE INDEX IF NOT EXISTS idx_lending_credit_lines_env
     ON lending.credit_lines (env_id);
 
+-- Schema evolution: the CREATE body above only builds on a fresh database;
+-- an already-provisioned one silently never gains columns from it. The two
+-- account bindings are declared idempotently, nullable here because a row
+-- written before the bindings existed has no account to name: such a line is
+-- unbound and the readers treat it as having no repayment account - it takes
+-- nothing from a sweep rather than guessing a place to take from.
+ALTER TABLE lending.credit_lines
+    ADD COLUMN IF NOT EXISTS account_id UUID;
+ALTER TABLE lending.credit_lines
+    ADD COLUMN IF NOT EXISTS repayment_account_id UUID;
+
 -- WHERE a line reads collateral (a position scope, a property reference):
 -- this row names the source, never the value. Distinct from the per-loan
 -- `collateral` registry - that is security pledged against a contract;
@@ -504,6 +515,13 @@ CREATE TABLE IF NOT EXISTS lending.credit_collateral_valuations (
 );
 CREATE INDEX IF NOT EXISTS idx_lending_credit_valuations_link
     ON lending.credit_collateral_valuations (link_id, observed_at);
+
+-- Schema evolution: the CREATE body above only builds on a fresh database;
+-- an already-provisioned one silently never gains columns from it. A reading
+-- written before encumbrance existed secures the asset against nothing, which
+-- is what a zero already means.
+ALTER TABLE lending.credit_collateral_valuations
+    ADD COLUMN IF NOT EXISTS encumbrance NUMERIC(28,10) NOT NULL DEFAULT 0;
 
 -- The authored LTV ladder as versioned data: asset classes, LTVs,
 -- concentration caps, the hard combined ceiling, the stale window. The
@@ -575,6 +593,17 @@ CREATE TABLE IF NOT EXISTS lending.credit_decisions (
 CREATE INDEX IF NOT EXISTS idx_lending_credit_decisions_line
     ON lending.credit_decisions (line_id, decided_at);
 
+-- Schema evolution: the CREATE body above only builds on a fresh database;
+-- an already-provisioned one silently never gains columns from it. A decision
+-- recorded before the draw existed has not been drawn, which is what a NULL
+-- draw is: the guarded UPDATE admits the first draw exactly once.
+ALTER TABLE lending.credit_decisions
+    ADD COLUMN IF NOT EXISTS drawn_amount NUMERIC(28,10);
+ALTER TABLE lending.credit_decisions
+    ADD COLUMN IF NOT EXISTS draw_posting_id UUID;
+ALTER TABLE lending.credit_decisions
+    ADD COLUMN IF NOT EXISTS drawn_at TIMESTAMPTZ;
+
 -- Band transitions (warning / restriction / margin_call / freeze / lifted):
 -- history is the record, never a mutable current-state.
 CREATE TABLE IF NOT EXISTS lending.credit_line_adjustments (
@@ -621,6 +650,26 @@ CREATE TABLE IF NOT EXISTS lending.credit_sweep_runs (
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (line_id, run_date)
 );
+-- Schema evolution: a database that predates the `running` claim still
+-- carries the narrower three-state check, so a run that is claimed fails on
+-- INSERT and the day can never be taken at all. Widen the vocabulary
+-- idempotently to the lifecycle the runner writes.
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conname = 'credit_sweep_runs_status_check'
+           AND conrelid = 'lending.credit_sweep_runs'::regclass
+    ) THEN
+        ALTER TABLE lending.credit_sweep_runs
+            DROP CONSTRAINT credit_sweep_runs_status_check;
+    END IF;
+    ALTER TABLE lending.credit_sweep_runs
+        ADD CONSTRAINT credit_sweep_runs_status_check
+        CHECK (status IN ('running', 'completed', 'skipped', 'failed'));
+EXCEPTION WHEN duplicate_object THEN
+    NULL;
+END $$;
 
 -- A repayment of a line: money that came back in and the draws it settled.
 -- This is what restores availability. The certificate's drawn figure is the

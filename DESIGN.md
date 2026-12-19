@@ -222,6 +222,17 @@ lending contract):
 | `credit_sweep_settings` | Which places may repay a line (copied from the catalog on open, each as the catalog declares it); WHICH one pays is chosen by rate, not by a fixed order - see "The sweep chooses by yield" | holder + env |
 | `credit_sweep_runs` | One sweep execution per (line, day), idempotent; claimed `running` at zero and closed with the outcome and the amount that moved | env |
 
+**Schema evolution is additive and idempotent.** `CREATE TABLE IF NOT EXISTS`
+is a no-op on a database that already carries the table, so a column or a
+widened CHECK added to a CREATE body never reaches an existing deployment.
+Every such change also lands as an idempotent `ALTER ... ADD COLUMN IF NOT
+EXISTS` (or a drop-and-re-add of the constraint guarded by `EXISTS`, for a
+widened vocabulary) beside the CREATE, so re-running `sql/init.sql` converges
+an existing schema. The `credit_lines` account bindings are nullable in that
+evolution: a line written before the binding existed is unbound, and the
+readers treat it as having no repayment account, which takes nothing from a
+sweep rather than guessing a place.
+
 **Capture and the draw.** An approved decision reserves; it does not
 move money. When the acquirer settles the purchase, the authorization
 switch captures it (`bank8-payments`, which settles the ledger hold) and

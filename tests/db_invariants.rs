@@ -1236,11 +1236,13 @@ async fn the_held_figure_is_read_from_the_repayment_account() {
                     .expect("line exists");
             assert_eq!(denomination, "CAD");
             assert_eq!(
-                held_account, repayment_account,
+                held_account,
+                Some(repayment_account),
                 "held is read from the customer's repayment account"
             );
             assert_ne!(
-                held_account, settlement_account,
+                held_account,
+                Some(settlement_account),
                 "held is never read from the shared settlement account"
             );
         })

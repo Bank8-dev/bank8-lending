@@ -791,11 +791,16 @@ pub async fn open_line(
 /// One customer's hold reduces that customer's limit and nobody else's.
 ///
 /// The caller owns the transaction and tenant context.
+///
+/// The repayment account is `Option`: a line written before the binding
+/// existed is unbound, and a reading with no repayment account makes the
+/// run smaller, never wrong - the certificate's `held` is zero when there is
+/// no account to hold against.
 pub async fn held_account_for_line(
     conn: &mut sqlx::PgConnection,
     env_id: Uuid,
     line_id: Uuid,
-) -> Result<Option<(String, Uuid)>, (StatusCode, String)> {
+) -> Result<Option<(String, Option<Uuid>)>, (StatusCode, String)> {
     sqlx::query_as(
         "SELECT denomination, repayment_account_id FROM credit_lines WHERE id = $1 AND env_id = $2",
     )
@@ -1555,7 +1560,12 @@ pub(crate) async fn issue_certificate(
     // not consume the limit. A repayment is subtracted only once ITS posting
     // is recorded too, so a repayment the ledger refused restores nothing
     // (DESIGN.md invariant 13): the money has to have come back.
-    let held = live_held(state, env_id, repayment_account, &denomination).await?;
+    // A line with no repayment account (written before the binding existed)
+    // holds against nothing: the ledger is not asked, and the figure is zero.
+    let held = match repayment_account {
+        Some(account) => live_held(state, env_id, account, &denomination).await?,
+        None => Decimal::ZERO,
+    };
     let drawn: Decimal = sqlx::query_scalar(
         r#"SELECT COALESCE(SUM(d.drawn_amount), 0)
              FROM credit_decisions d
@@ -2138,7 +2148,17 @@ pub async fn capture_decision(
     // The source of funds is never taken from the request: it is the
     // line's own funding account, bound when the line opened. Only the
     // destination (the acquirer's settlement account) is the caller's to name.
-    let account_id: Uuid = row.get("account_id");
+    //
+    // A line written before the binding existed has no funding account, so
+    // there is nowhere for the draw to post from: refuse it as a conflict
+    // rather than decoding NULL into a Uuid (which panics) or quietly
+    // picking an account.
+    let Some(account_id) = row.get::<Option<Uuid>, _>("account_id") else {
+        return Err((
+            StatusCode::CONFLICT,
+            "the line has no funding account to draw from".into(),
+        ));
+    };
     let denomination: String = row.get("denomination");
 
     // Claim the draw BEFORE the money moves. The guard admits one draw per
@@ -2802,7 +2822,7 @@ pub async fn run_nightly_payback_sweep(
 ) -> Result<Vec<SweepRunResult>, (StatusCode, String)> {
     let mut conn = state.pool.begin().await.map_err(err_db)?;
     set_tenant_context(&mut conn, env_id).await;
-    let lines: Vec<(Uuid, Uuid, Uuid, String)> = sqlx::query_as(
+    let lines: Vec<(Uuid, Option<Uuid>, Option<Uuid>, String)> = sqlx::query_as(
         r#"SELECT id, account_id, repayment_account_id, denomination
              FROM credit_lines
             WHERE env_id = $1 AND status = 'active'
@@ -2816,6 +2836,19 @@ pub async fn run_nightly_payback_sweep(
 
     let mut results = Vec::with_capacity(lines.len());
     for (line_id, funding_account, repayment_account, denomination) in lines {
+        // A line with no repayment account (written before the binding
+        // existed) takes nothing: a repayment needs a place to come from, and
+        // guessing one would spend money the customer never nominated.
+        let (Some(funding_account), Some(repayment_account)) = (funding_account, repayment_account)
+        else {
+            results.push(SweepRunResult {
+                line_id,
+                amount: Decimal::ZERO,
+                status: RUN_SKIPPED.to_string(),
+                detail: "the line has no repayment account".to_string(),
+            });
+            continue;
+        };
         let result = sweep_one_line(
             state,
             env_id,
