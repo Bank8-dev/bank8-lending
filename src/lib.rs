@@ -15,7 +15,6 @@ pub mod event_consumer;
 pub mod handlers;
 pub mod notices;
 pub mod openapi;
-pub mod peer;
 pub mod syndication;
 
 // The utoipa dump for registration::print - mirrored from main.rs.
