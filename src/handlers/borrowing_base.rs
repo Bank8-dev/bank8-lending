@@ -511,10 +511,24 @@ fn not_found(line_id: Uuid) -> (StatusCode, String) {
 /// the customer's book is invisible.
 pub async fn resolve_target_env(
     a: &crate::auth::AuthContext,
+    headers: &HeaderMap,
     q: &TargetEnvQuery,
 ) -> Result<Uuid, (StatusCode, String)> {
     let own = a.env_id();
-    let requested = q.target_env_id.as_deref();
+    // The tenant a caller acts for: the platform's per-request carrier
+    // (`x-sentin8-target-env-id`, sent by a peer service on its own behalf)
+    // or the CLI lane's `?target_env_id=` query. Tenancy travels per request
+    // while ownership stays per identity (bus DESIGN §4.3); the TLS-injected
+    // `x-sentin8-env-id` cannot carry it (the context middleware replaces it
+    // from the Host mapping, and the platform-plane Host resolves to the
+    // SYSTEM env). AGENTS.md: "Services read these headers - never do their
+    // own hostname-based tenant resolution".
+    let header_target = headers
+        .get(crate::handlers::TARGET_ENV_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let requested = header_target.or(q.target_env_id.as_deref());
     let env = match requested {
         None => own,
         Some(s) => {
@@ -539,10 +553,15 @@ pub async fn resolve_target_env(
                     })
                 })
                 .unwrap_or(false);
+            // A certificate-authenticated workload (the authorization record
+            // is its enroll-published scope set; the caller is not a person
+            // and may serve any tenant) or an admin scope.
+            let workload = a.workload.is_some();
             let authorized = a.claims.is_platform_admin()
                 || a.claims.is_org_admin()
                 || a.claims.is_env_admin()
-                || m2m_granted;
+                || m2m_granted
+                || workload;
             if !authorized {
                 return Err((
                     StatusCode::FORBIDDEN,
@@ -840,14 +859,7 @@ async fn live_held(
     );
     let request = http.get(&url);
     // Pin the tenant explicitly: a workload transport carries none.
-    let request = sentin8::middleware::attach_context_to(
-        request,
-        None,
-        Some(&sentin8::middleware::TenantMarker {
-            env_id: Some(env_id.to_string()),
-            ..Default::default()
-        }),
-    );
+    let request = crate::handlers::with_tenant(request, env_id);
     let body = match tokio::time::timeout(std::time::Duration::from_secs(3), request.send()).await {
         Ok(Ok(resp)) if resp.status().is_success() => resp,
         Ok(Ok(resp)) => {
@@ -930,14 +942,7 @@ pub(crate) async fn live_sweep_places(
         shortfall
     );
     let request = http.get(&url);
-    let request = sentin8::middleware::attach_context_to(
-        request,
-        None,
-        Some(&sentin8::middleware::TenantMarker {
-            env_id: Some(env_id.to_string()),
-            ..Default::default()
-        }),
-    );
+    let request = crate::handlers::with_tenant(request, env_id);
     let body = match tokio::time::timeout(std::time::Duration::from_secs(3), request.send()).await {
         Ok(Ok(resp)) if resp.status().is_success() => resp,
         Ok(Ok(resp)) => {
@@ -1166,14 +1171,7 @@ async fn live_settlement_account(
         state.config.sentin8_ledger_url.trim_end_matches('/')
     );
     let request = http.get(&url);
-    let request = sentin8::middleware::attach_context_to(
-        request,
-        None,
-        Some(&sentin8::middleware::TenantMarker {
-            env_id: Some(env_id.to_string()),
-            ..Default::default()
-        }),
-    );
+    let request = crate::handlers::with_tenant(request, env_id);
     let response =
         match tokio::time::timeout(std::time::Duration::from_secs(3), request.send()).await {
             Ok(Ok(response)) if response.status().is_success() => response,
@@ -1243,14 +1241,7 @@ pub(crate) async fn live_account(
         "auth_user_id": auth_user_id,
     }));
     // Pin the tenant explicitly: a workload transport carries none.
-    let request = sentin8::middleware::attach_context_to(
-        request,
-        None,
-        Some(&sentin8::middleware::TenantMarker {
-            env_id: Some(env_id.to_string()),
-            ..Default::default()
-        }),
-    );
+    let request = crate::handlers::with_tenant(request, env_id);
     let resp = match tokio::time::timeout(std::time::Duration::from_secs(3), request.send()).await {
         Ok(Ok(resp)) => resp,
         Ok(Err(e)) => {
@@ -1443,7 +1434,7 @@ pub async fn recompute_certificate(
     // The tenant env: the caller's own unless a platform caller names one
     // (`?target_env_id`) - the CLI lane rides this param because the ops
     // token resolves to the SYSTEM env, where this env's lines are absent.
-    let env_id = resolve_target_env(&a, &teq).await?;
+    let env_id = resolve_target_env(&a, &headers, &teq).await?;
     let mut tx = state.pool.begin().await.map_err(err_db)?;
     set_tenant_context(&mut tx, env_id).await;
     // A customer may recompute only their own line; the nightly sweep, which
@@ -1742,7 +1733,7 @@ pub async fn decide(
 ) -> Result<Json<AuthorisationResponse>, (StatusCode, String)> {
     let started = std::time::Instant::now();
     let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
-    let env_id = resolve_target_env(&a, &teq).await?;
+    let env_id = resolve_target_env(&a, &headers, &teq).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -1953,7 +1944,7 @@ pub async fn record_decision_hold(
         sentin8::shield::EvalTarget::new("bank8:lending:credit:decisions:write"),
     )
     .await?;
-    let env_id = resolve_target_env(&a, &teq).await?;
+    let env_id = resolve_target_env(&a, &headers, &teq).await?;
     let hold_id = req.hold_id.trim();
     if hold_id.is_empty() {
         return Err((
@@ -2082,7 +2073,7 @@ pub async fn capture_decision(
         sentin8::shield::EvalTarget::new("bank8:lending:credit:decisions:write"),
     )
     .await?;
-    let env_id = resolve_target_env(&a, &teq).await?;
+    let env_id = resolve_target_env(&a, &headers, &teq).await?;
 
     // Read the decision and its line. The database is released before the
     // ledger is called.
@@ -2196,6 +2187,7 @@ pub async fn capture_decision(
     );
     let posting_id = match crate::handlers::post_to_ledger(
         &state,
+        env_id,
         &format!("lending-credit-draw-{id}"),
         &idempotency_key,
         "WITHDRAWAL",
@@ -3243,6 +3235,7 @@ async fn sweep_one_line(
         .collect();
     let posting = crate::handlers::post_batch_to_ledger(
         state,
+        env_id,
         &format!("lending-credit-sweep-{line_id}"),
         &idempotency_key,
         denomination,
@@ -3474,7 +3467,7 @@ pub async fn land_reading(
     .await?;
     validate_reading(req.value)?;
     validate_encumbrance(req.encumbrance)?;
-    let env_id = resolve_target_env(&a, &teq).await?;
+    let env_id = resolve_target_env(&a, &headers, &teq).await?;
     let mut tx = state.pool.begin().await.map_err(err_db)?;
     set_tenant_context(&mut tx, env_id).await;
     // A customer may land a reading only on their own line; the collateral
@@ -3580,7 +3573,7 @@ pub async fn register_property_charge(
     )
     .await?;
     validate_charge(&req.lien_registration, req.lien_registry_ref.as_deref())?;
-    let env_id = resolve_target_env(&a, &teq).await?;
+    let env_id = resolve_target_env(&a, &headers, &teq).await?;
     let mut tx = state.pool.begin().await.map_err(err_db)?;
     set_tenant_context(&mut tx, env_id).await;
     owned_line(&mut tx, &a, id, env_id).await?;
@@ -3797,7 +3790,7 @@ pub async fn upsert_policy(
     // Shape validation at write: entries non-empty, LTVs in [0, 1],
     // ceiling in (0, 1]. The recompute re-validates semantically.
     let parsed = validate_policy(&req.parameters)?;
-    let env_id = resolve_target_env(&a, &teq).await?;
+    let env_id = resolve_target_env(&a, &headers, &teq).await?;
     let mut tx = state.pool.begin().await.map_err(err_db)?;
     set_tenant_context(&mut tx, env_id).await;
     let row = sqlx::query_scalar::<_, Uuid>(
@@ -3867,7 +3860,7 @@ pub async fn activate_policy(
         sentin8::shield::EvalTarget::new("bank8:lending:credit:policies:write"),
     )
     .await?;
-    let env_id = resolve_target_env(&a, &teq).await?;
+    let env_id = resolve_target_env(&a, &headers, &teq).await?;
     let mut tx = state.pool.begin().await.map_err(err_db)?;
     set_tenant_context(&mut tx, env_id).await;
     // The ladder to activate, and the one it supersedes (read together so
@@ -3994,7 +3987,7 @@ pub async fn record_band_change(
             "notice_days must not be negative".into(),
         ));
     }
-    let env_id = resolve_target_env(&a, &teq).await?;
+    let env_id = resolve_target_env(&a, &headers, &teq).await?;
     let mut tx = state.pool.begin().await.map_err(err_db)?;
     set_tenant_context(&mut tx, env_id).await;
     owned_line(&mut tx, &a, id, env_id).await?;
@@ -4134,14 +4127,7 @@ async fn send_band_notice(
         customer_id
     );
     let request = http.get(&url);
-    let request = sentin8::middleware::attach_context_to(
-        request,
-        None,
-        Some(&sentin8::middleware::TenantMarker {
-            env_id: Some(env_id.to_string()),
-            ..Default::default()
-        }),
-    );
+    let request = crate::handlers::with_tenant(request, env_id);
     let recipient: Option<(Option<Uuid>, Option<String>)> =
         match tokio::time::timeout(std::time::Duration::from_millis(500), request.send()).await {
             Ok(Ok(resp)) if resp.status().is_success() => {

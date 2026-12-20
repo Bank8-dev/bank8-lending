@@ -29,6 +29,38 @@ use uuid::Uuid;
 
 use crate::auth;
 use crate::config::LendingConfig;
+
+/// The platform's per-request tenancy carrier (the ledger's
+/// `handlers::TARGET_ENV_HEADER`).
+///
+/// A peer call made on a tenant's behalf names the tenant here: tenancy
+/// travels per request while ownership stays per identity
+/// (`sentin8-bus/DESIGN.md` §4.3). The TLS-injected `x-sentin8-env-id` cannot
+/// carry it - the context middleware replaces that header from the Host
+/// mapping, and the platform-plane Host resolves to the SYSTEM environment.
+/// AGENTS.md: "Services read these headers - never do their own
+/// hostname-based tenant resolution".
+pub(crate) const TARGET_ENV_HEADER: &str = "x-sentin8-target-env-id";
+
+/// Attach the caller's tenant to an outbound ledger request.
+///
+/// Both the correlation/tenant context AND the explicit target-env carrier:
+/// the context header documents the intent, the target-env header is what the
+/// receiving service actually resolves the tenant from.
+pub(crate) fn with_tenant(
+    request: reqwest::RequestBuilder,
+    env_id: Uuid,
+) -> reqwest::RequestBuilder {
+    let request = sentin8::middleware::attach_context_to(
+        request,
+        None,
+        Some(&sentin8::middleware::TenantMarker {
+            env_id: Some(env_id.to_string()),
+            ..Default::default()
+        }),
+    );
+    request.header(TARGET_ENV_HEADER, env_id.to_string())
+}
 use crate::domain::{
     self, AmortizationMethod, DayCount, InterestMethod, Outstanding, ScheduleInput,
 };
@@ -1468,6 +1500,7 @@ pub async fn disburse_loan(
         None => {
             post_to_ledger(
                 &state,
+                a.env_id(),
                 &format!("lending-disb-{id}-{reference}"),
                 &idem,
                 "WITHDRAWAL",
@@ -1491,6 +1524,7 @@ pub async fn disburse_loan(
                 );
                 let pid = post_to_ledger(
                     &state,
+                    a.env_id(),
                     &format!("lending-disb-{id}-{reference}-{}", p.participant_account_id),
                     &participant_idem,
                     "WITHDRAWAL",
@@ -1705,6 +1739,7 @@ pub async fn repay_loan(
 
     let posting_id = post_to_ledger(
         &state,
+        a.env_id(),
         &format!("lending-repay-{id}-{reference}"),
         &idem,
         "WITHDRAWAL",
@@ -1828,6 +1863,7 @@ pub async fn repay_loan(
             // died between lenders, with nothing to retry against.
             post_batch_to_ledger(
                 &state,
+                a.env_id(),
                 &format!("lending-synd-{id}-{txn_id}"),
                 &format!("loan:{id}:syndication:{txn_id}"),
                 &denomination,
@@ -2009,6 +2045,7 @@ pub(crate) struct LedgerLeg {
 /// place the ledger's refusal is passed through.
 pub(crate) async fn post_to_ledger(
     state: &AppState,
+    env_id: Uuid,
     batch_id: &str,
     idempotency_key: &str,
     instruction_type: &str,
@@ -2020,6 +2057,7 @@ pub(crate) async fn post_to_ledger(
 ) -> Result<Uuid, (StatusCode, String)> {
     post_batch_to_ledger(
         state,
+        env_id,
         batch_id,
         idempotency_key,
         denomination,
@@ -2044,6 +2082,7 @@ pub(crate) async fn post_to_ledger(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn post_batch_to_ledger(
     state: &AppState,
+    env_id: Uuid,
     batch_id: &str,
     idempotency_key: &str,
     denomination: &str,
@@ -2082,9 +2121,7 @@ pub(crate) async fn post_batch_to_ledger(
         "{}/v1/postings",
         state.config.sentin8_ledger_url.trim_end_matches('/')
     );
-    let resp = http
-        .post(&url)
-        .json(&body)
+    let resp = with_tenant(http.post(&url).json(&body), env_id)
         .send()
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, format!("ledger reachable? {e}")))?;
@@ -2544,6 +2581,7 @@ pub async fn write_off_loan(
     let idem = format!("loan:{id}:{kind}");
     let posting_id = post_to_ledger(
         &state,
+        a.env_id(),
         &format!("lending-wo-{id}"),
         &idem,
         "WITHDRAWAL",
