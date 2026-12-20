@@ -34,7 +34,18 @@ pub struct LendingConfig {
     pub sentin8_auth_issuer: String,
     pub sentin8_auth_jwks_url: String,
     /// Ledger service base URL - the only place balances move.
+    ///
+    /// The PLATFORM-plane host (`bank8-ledger.ops.sys.{domain}`). It is the
+    /// ledger's SYSTEM-environment address, so a caller must not send a
+    /// tenant's read or write here: the TLS context middleware resolves the
+    /// host to the system env and overrides `x-sentin8-env-id` with it. Every
+    /// tenant-facing call goes through `ledger_base_url` (the env FQDN from
+    /// `bank8::peer`); this field is the fallback when `SENTIN8_LEDGER_URL`
+    /// is set explicitly (the test/override lane).
     pub sentin8_ledger_url: String,
+    /// True when `SENTIN8_LEDGER_URL` was set explicitly - an operator's
+    /// override (a test double, a staging host) wins over the tenant FQDN.
+    pub sentin8_ledger_url_overridden: bool,
     /// Sentin8:Bus base URL - used by the env-init consumer that seeds the
     /// standard loan products when the service is enabled for a new env.
     pub sentin8_bus_url: String,
@@ -77,13 +88,17 @@ impl LendingConfig {
                 .unwrap_or_else(|_| cfg.sentin8_auth_issuer()),
             sentin8_auth_jwks_url: env::var("SENTIN8_AUTH_JWKS_URL")
                 .unwrap_or_else(|_| cfg.sentin8_auth_jwks_url()),
-            // Derive the fully-qualified ledger host from the platform
-            // domain, the way Payments does (`cfg.platform_domain`). A bare
-            // `https://bank8-ledger` is not resolvable: every posting fails
-            // with "error sending request for url", which surfaces as a 502
-            // and reads like ledger being down.
+            // The ledger's platform-plane host: the SYSTEM-environment
+            // address, and a fallback only. A tenant read or write must not
+            // use it (the TLS layer resolves `*.ops.sys.*` to the system env
+            // and overrides the caller's env marker), so every tenant-facing
+            // call composes the env FQDN through `ledger_base_url`. A bare
+            // `https://bank8-ledger` is not resolvable and would read like the
+            // ledger being down, so the fallback keeps the fully-qualified
+            // host rather than the bare leaf.
             sentin8_ledger_url: env::var("SENTIN8_LEDGER_URL")
                 .unwrap_or_else(|_| format!("https://{}", cfg.platform_domain("bank8:ledger"))),
+            sentin8_ledger_url_overridden: env::var("SENTIN8_LEDGER_URL").is_ok(),
             // Sentin8:Bus - the env-init consumer's transport. Without it the
             // declared `seed_loan_products` hook has nothing to subscribe on.
             sentin8_bus_url: env::var("SENTIN8_BUS_URL").unwrap_or_else(|_| cfg.sentin8_bus_url()),

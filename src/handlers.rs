@@ -1468,6 +1468,7 @@ pub async fn disburse_loan(
         None => {
             post_to_ledger(
                 &state,
+                a.env_id(),
                 &format!("lending-disb-{id}-{reference}"),
                 &idem,
                 "WITHDRAWAL",
@@ -1491,6 +1492,7 @@ pub async fn disburse_loan(
                 );
                 let pid = post_to_ledger(
                     &state,
+                    a.env_id(),
                     &format!("lending-disb-{id}-{reference}-{}", p.participant_account_id),
                     &participant_idem,
                     "WITHDRAWAL",
@@ -1705,6 +1707,7 @@ pub async fn repay_loan(
 
     let posting_id = post_to_ledger(
         &state,
+        a.env_id(),
         &format!("lending-repay-{id}-{reference}"),
         &idem,
         "WITHDRAWAL",
@@ -1828,6 +1831,7 @@ pub async fn repay_loan(
             // died between lenders, with nothing to retry against.
             post_batch_to_ledger(
                 &state,
+                a.env_id(),
                 &format!("lending-synd-{id}-{txn_id}"),
                 &format!("loan:{id}:syndication:{txn_id}"),
                 &denomination,
@@ -2009,6 +2013,7 @@ pub(crate) struct LedgerLeg {
 /// place the ledger's refusal is passed through.
 pub(crate) async fn post_to_ledger(
     state: &AppState,
+    env_id: Uuid,
     batch_id: &str,
     idempotency_key: &str,
     instruction_type: &str,
@@ -2020,6 +2025,7 @@ pub(crate) async fn post_to_ledger(
 ) -> Result<Uuid, (StatusCode, String)> {
     post_batch_to_ledger(
         state,
+        env_id,
         batch_id,
         idempotency_key,
         denomination,
@@ -2044,6 +2050,7 @@ pub(crate) async fn post_to_ledger(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn post_batch_to_ledger(
     state: &AppState,
+    env_id: Uuid,
     batch_id: &str,
     idempotency_key: &str,
     denomination: &str,
@@ -2078,10 +2085,8 @@ pub(crate) async fn post_batch_to_ledger(
         "instructions": instructions,
     });
 
-    let url = format!(
-        "{}/v1/postings",
-        state.config.sentin8_ledger_url.trim_end_matches('/')
-    );
+    let base = crate::peer::ledger_base_url(&state.config, env_id).await?;
+    let url = format!("{}/v1/postings", base);
     let resp = http
         .post(&url)
         .json(&body)
@@ -2544,6 +2549,7 @@ pub async fn write_off_loan(
     let idem = format!("loan:{id}:{kind}");
     let posting_id = post_to_ledger(
         &state,
+        a.env_id(),
         &format!("lending-wo-{id}"),
         &idem,
         "WITHDRAWAL",

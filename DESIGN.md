@@ -567,6 +567,22 @@ so a repayment is always explainable after the fact.
 - **Ledger interaction**: posting via `POST /v1/postings`; reads via the
   public account, balance, and product APIs. A cross-schema grant on
   `ledger.*` is a defect.
+- **Tenant-scoped peer address**: every ledger call for a tenant addresses
+  the ledger on THAT tenant's host,
+  `https://bank8-ledger.{env_slug}.{org_domain}` (`src/peer.rs`,
+  `bank8::peer::env_peer_base` from the environment identity read through
+  Sys's tenant-snapshot API with the `bank8:lending-sys` workload). The
+  configured base (`SENTIN8_LEDGER_URL`, else the ledger's
+  `bank8-ledger.ops.sys.*` host) is the ledger's SYSTEM-environment
+  address: the TLS context middleware resolves `*.ops.sys.*` statically to
+  the system env and re-injects `x-sentin8-env-id` from the Host, so a
+  tenant read or write sent there answers from the wrong environment -
+  that is how a credit line refused with "the ledger must have exactly one
+  active line-of-credit account" (the internal-accounts read found none in
+  the system env). The system environment composes to the same host, so a
+  system-env caller is unaffected. An explicit `SENTIN8_LEDGER_URL`
+  override (test double, staging) wins; an unreadable env identity fails
+  closed (a band notice skips, the band change stands).
 - **Idempotency**: every movement carries a deterministic key
   (`loan:{id}:{kind}:{reference}`); the ledger's partial unique index on
   `(env_id, idempotency_key)` absorbs a retry. Accrual is unique per

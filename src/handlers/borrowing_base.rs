@@ -832,11 +832,10 @@ async fn live_held(
     };
     // A denomination is an ISO 4217 code (ASCII letters), so it needs no
     // encoding in a query string.
+    let base = crate::peer::ledger_base_url(&state.config, env_id).await?;
     let url = format!(
         "{}/v1/accounts/{}/availability?denomination={}",
-        state.config.sentin8_ledger_url.trim_end_matches('/'),
-        account_id,
-        denomination
+        base, account_id, denomination
     );
     let request = http.get(&url);
     // Pin the tenant explicitly: a workload transport carries none.
@@ -921,9 +920,10 @@ pub(crate) async fn live_sweep_places(
             "lending ledger transport unavailable - workload certificate not minted".into(),
         ));
     };
+    let base = crate::peer::ledger_base_url(&state.config, env_id).await?;
     let url = format!(
         "{}/v1/accounts/{}/funding-places?order={}&include_target=true&max_rate_age_hours={}&shortfall={}",
-        state.config.sentin8_ledger_url.trim_end_matches('/'),
+        base,
         target_account,
         order,
         max_rate_age_hours,
@@ -1161,9 +1161,10 @@ async fn live_settlement_account(
             "lending ledger transport unavailable - workload certificate not minted".into(),
         ));
     };
+    let base = crate::peer::ledger_base_url(&state.config, env_id).await?;
     let url = format!(
         "{}/v1/internal-accounts?product_type=line_of_credit_account",
-        state.config.sentin8_ledger_url.trim_end_matches('/')
+        base
     );
     let request = http.get(&url);
     let request = sentin8::middleware::attach_context_to(
@@ -1233,11 +1234,8 @@ pub(crate) async fn live_account(
             "lending ledger transport unavailable - workload certificate not minted".into(),
         ));
     };
-    let url = format!(
-        "{}/v1/accounts/{}/owner-match",
-        state.config.sentin8_ledger_url.trim_end_matches('/'),
-        account_id
-    );
+    let base = crate::peer::ledger_base_url(&state.config, env_id).await?;
+    let url = format!("{}/v1/accounts/{}/owner-match", base, account_id);
     let request = http.post(&url).json(&serde_json::json!({
         "customer_id": customer_id,
         "auth_user_id": auth_user_id,
@@ -2196,6 +2194,7 @@ pub async fn capture_decision(
     );
     let posting_id = match crate::handlers::post_to_ledger(
         &state,
+        env_id,
         &format!("lending-credit-draw-{id}"),
         &idempotency_key,
         "WITHDRAWAL",
@@ -3243,6 +3242,7 @@ async fn sweep_one_line(
         .collect();
     let posting = crate::handlers::post_batch_to_ledger(
         state,
+        env_id,
         &format!("lending-credit-sweep-{line_id}"),
         &idempotency_key,
         denomination,
@@ -4127,12 +4127,17 @@ async fn send_band_notice(
     };
 
     // The ledger's public customer read: the recipient by auth user, the
-    // email as the fallback address.
-    let url = format!(
-        "{}/v1/customers/{}",
-        state.config.sentin8_ledger_url.trim_end_matches('/'),
-        customer_id
-    );
+    // email as the fallback address. A notice is best-effort (the recorded
+    // band change stands), so an unresolvable tenant ledger address skips the
+    // notice rather than failing the band change.
+    let base = match crate::peer::ledger_base_url(&state.config, env_id).await {
+        Ok(base) => base,
+        Err((_, reason)) => {
+            tracing::warn!(line_id = %line_id, error = %reason, "band notice: the ledger's tenant address could not be resolved - skipped");
+            return;
+        }
+    };
+    let url = format!("{}/v1/customers/{}", base, customer_id);
     let request = http.get(&url);
     let request = sentin8::middleware::attach_context_to(
         request,
