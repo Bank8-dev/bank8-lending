@@ -464,6 +464,32 @@ is shared by every line, so its hold figure says nothing about one
 customer. A stale reading is not carried: when the ledger cannot be
 asked, the recompute refuses rather than guessing.
 
+**The bank's day is the ledger's.** The certificate is issued for the
+bank's business date, never the service's wall clock: the recompute, the
+nightly certificate sweep and the nightly payback sweep all read
+`GET /v1/business-date` from the ledger, so advancing the bank's day
+moves every certificate and every sweep run with it. The certificate is
+immutable per `(line, bank day)`: a recompute on the same bank day
+returns the existing letter, and the day's letter is what a decision
+enforces. Reading freshness stays the reading's real age against the
+policy's stale window - advancing the bank's day re-prices the limit with
+the readings the bank holds, it does not make them stale.
+
+**The arranged facility is the line's headroom the ledger lets a hold
+reserve.** A collateral-backed card holds against the customer's
+repayment account, which holds no cash for the purchase. After a
+certificate is issued and after any draw or repayment moves `drawn`, the
+engine publishes `limit - drawn` as the arranged facility on the
+repayment account (`PUT /v1/accounts/{id}/facility`). The ledger's hold
+availability is `balance + facility - SUM(active holds)`, so the switch's
+hold is backed by the line's own headroom: an approval reserves against
+the line, and a second authorization sees the first's hold. The facility
+is credit, never cash - the repayment sweep still reads the balance less
+holds only, so it can never draw against a credit line. A facility that
+cannot be published is logged and the certificate still stands: the
+ledger then refuses a hold beyond the last published figure, never
+approves beyond it.
+
 **The certificate is issued on a schedule, after the payback sweep.**
 A certificate used to be issued only when a recompute was asked for,
 so a line's limit stayed at the day it was last requested and a JIT
@@ -651,10 +677,13 @@ Schedule generation is pure computation and can run concurrently.
     The authorization switch places its hold on the customer's account -
     the line's repayment account - so the certificate's `held` is that
     account's live held figure: what is pending on one customer's card
-    reduces that customer's limit and no one else's. A draw posts from
-    the bank's settlement account to the acquirer's. The settlement
-    account is shared by every line and its hold figure says nothing
-    about one customer, so `held` is never read from it.
+    reduces that customer's limit and no one else's. The hold is backed
+    by the arranged facility the engine publishes on that account (the
+    line's headroom, `limit - drawn`), never by cash the customer did not
+    deposit. A draw posts from the bank's settlement account to the
+    acquirer's. The settlement account is shared by every line and its
+    hold figure says nothing about one customer, so `held` is never read
+    from it.
 13. **A repayment is a posting, never a number edited by hand.** The
     sweep repays a line by posting money through the ledger's public API
     (a `WITHDRAWAL` from the source into the line's funding account) and
@@ -729,6 +758,15 @@ Schedule generation is pure computation and can run concurrently.
     line's failure never stops the others. The certificate reports the
     date the next one is due, so a screen can say when the limit will
     next be recalculated.
+21. **The bank's day is the ledger's, and the facility follows the line's
+    headroom.** The certificate's `as_of`, the nightly certificate day and
+    the sweep's claim day all come from the ledger's business date, never
+    the service's wall clock. After a certificate is issued and after any
+    draw or repayment, the engine publishes `limit - drawn` as the
+    arranged facility on the repayment account, so a hold the switch
+    places is backed by the line's own headroom rather than the customer's
+    cash. The facility is credit, never cash: it is never a repayment
+    source and never a drawn substitute.
 
 - **Contracts crate** - shared loan/schedule/allocation shapes for the
   SDK facade.

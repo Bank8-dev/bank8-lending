@@ -299,9 +299,12 @@ pub fn decide_authorization(
             };
         }
         return Decision::Decline {
+            // A stable token first, then the sentence a customer can read:
+            // the switch maps the token to the network's insufficient-funds
+            // code (51), a dispute reads the sentence.
             reason: format!(
-                "amount {} exceeds available {}",
-                amount, certificate.available
+                "insufficient_availability: amount {amount} exceeds available {}",
+                certificate.available
             ),
         };
     }
@@ -1032,7 +1035,11 @@ mod tests {
         let d = decide_authorization(false, &c, dec("900"), &tranches(), false);
         match d {
             Decision::Decline { reason } => {
-                assert!(reason.contains("exceeds available"), "got: {reason}")
+                assert!(reason.contains("exceeds available"), "got: {reason}");
+                assert!(
+                    reason.starts_with("insufficient_availability"),
+                    "the over-limit decline carries the stable token the switch maps to 51: {reason}"
+                );
             }
             other => panic!("expected a decline, got {other:?}"),
         }

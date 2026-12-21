@@ -114,6 +114,16 @@ graph TD
 
 ## Rationale, Trade-offs, and Alternatives
 
+- **The bank's day is the ledger's business date.** The certificate's
+  `as_of`, the nightly certificate day and the sweep's claim day come from
+  `GET /v1/business-date`, so advancing the bank's day moves the whole
+  credit calendar with no second clock in this service. Reading freshness
+  stays the reading's real age.
+- **The arranged facility is the hold's backing.** The engine publishes the
+  line's headroom (`limit - drawn`) on the customer's repayment account, so
+  the switch's hold is backed by the line's credit rather than the
+  customer's cash; the ledger's hold arithmetic stays one rule.
+
 - **Data-driven amortization.** A compiled-in set of amortization
   methods becomes a change request the moment the bank invents product
   fourteen. Versioned, simulatable templates keep the type space open

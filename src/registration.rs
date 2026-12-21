@@ -44,6 +44,13 @@ const M2M_GRANTS: &[M2mGrant] = &[
             // ledger's live holds (DESIGN.md "Held and drawn are live"). A
             // carried-forward figure is refused in favour of this read.
             "bank8:ledger:holds:read",
+            // The bank's day and instant come from the ledger's business-date
+            // cursor (`GET /v1/business-date`), and the line's headroom is
+            // published as the arranged facility on its repayment account
+            // (`PUT /v1/accounts/{id}/facility`): credit the ledger lets a
+            // hold reserve beyond the account's own balance (DESIGN.md
+            // "The arranged facility").
+            "bank8:ledger:facility:write",
             // BRD-13: the customer notice of each band change lands in the
             // customer's existing messages page (Sentin8:Post). The notice is
             // not a money path: a refused notice never fails a recorded band

@@ -830,6 +830,230 @@ pub async fn held_account_for_line(
     .map_err(err_db)
 }
 
+/// The bank's day, read from the ledger's business-date cursor.
+///
+/// The ledger owns the bank's calendar: `GET /v1/business-date` answers the
+/// day everything in the bank is booked to. The certificate is issued for
+/// that day (one per line per bank day, immutable) and the nightly sweep
+/// claims that day - so advancing the bank's day moves the certificate and
+/// the sweep with it, with no second clock in this service.
+///
+/// A ledger that has never closed answers today's date (`established: false`).
+/// The read is bounded and fails closed: an unreachable ledger refuses
+/// instead of booking a day the bank did not name.
+pub(crate) struct BankClock {
+    pub today: chrono::NaiveDate,
+}
+
+pub(crate) async fn live_bank_clock(
+    state: &AppState,
+    env_id: Uuid,
+) -> Result<BankClock, (StatusCode, String)> {
+    let Some(http) = state.config.ledger_http.as_ref() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "lending ledger transport unavailable - workload certificate not minted".into(),
+        ));
+    };
+    let url = format!(
+        "{}/v1/business-date",
+        state.config.sentin8_ledger_url.trim_end_matches('/')
+    );
+    let request = crate::handlers::with_tenant(http.get(&url), env_id);
+    let body = match tokio::time::timeout(std::time::Duration::from_secs(3), request.send()).await {
+        Ok(Ok(resp)) if resp.status().is_success() => resp,
+        Ok(Ok(resp)) => {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                format!("ledger refused the business-date read: {}", resp.status()),
+            ))
+        }
+        Ok(Err(e)) => {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                format!("ledger unreachable for the business date: {e}"),
+            ))
+        }
+        Err(_) => {
+            return Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                "ledger did not answer the business date in time".into(),
+            ))
+        }
+    };
+    let parsed: serde_json::Value = body.json().await.map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            format!("ledger business-date answer unreadable: {e}"),
+        )
+    })?;
+    let today: chrono::NaiveDate = parsed
+        .get("business_date")
+        .and_then(|v| v.as_str())
+        .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_GATEWAY,
+                "ledger answer carried no business date".to_string(),
+            )
+        })?;
+    Ok(BankClock { today })
+}
+
+/// Publish the arranged facility a line's headroom gives its repayment
+/// account: the account may hold against the facility beyond its own balance.
+///
+/// `facility = limit - drawn` for the day's certificate - the credit the
+/// line grants the customer, independent of the holds already placed (the
+/// ledger subtracts its own active holds from `balance + facility`). A line
+/// with no certificate or no repayment account publishes nothing; a line
+/// whose ledger refuses is an error the caller surfaces, never a silent skip.
+///
+/// Bounded and idempotent on the ledger side: the latest publication wins.
+pub(crate) async fn publish_facility(
+    state: &AppState,
+    env_id: Uuid,
+    repayment_account: Uuid,
+    denomination: &str,
+    facility: Decimal,
+) -> Result<(), (StatusCode, String)> {
+    let Some(http) = state.config.ledger_http.as_ref() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "lending ledger transport unavailable - workload certificate not minted".into(),
+        ));
+    };
+    let url = format!(
+        "{}/v1/accounts/{}/facility",
+        state.config.sentin8_ledger_url.trim_end_matches('/'),
+        repayment_account
+    );
+    let body = serde_json::json!({
+        "denomination": denomination,
+        "amount": facility.max(Decimal::ZERO).to_string(),
+    });
+    let request = crate::handlers::with_tenant(http.put(&url).json(&body), env_id);
+    match tokio::time::timeout(std::time::Duration::from_secs(3), request.send()).await {
+        Ok(Ok(resp)) if resp.status().is_success() => Ok(()),
+        Ok(Ok(resp)) => Err((
+            StatusCode::BAD_GATEWAY,
+            format!("ledger refused the facility publication: {}", resp.status()),
+        )),
+        Ok(Err(e)) => Err((
+            StatusCode::BAD_GATEWAY,
+            format!("ledger unreachable for the facility publication: {e}"),
+        )),
+        Err(_) => Err((
+            StatusCode::GATEWAY_TIMEOUT,
+            "ledger did not answer the facility publication in time".into(),
+        )),
+    }
+}
+
+/// The line's live drawn figure: its posted draws less what has been repaid
+/// against them. A decision counts what has settled, never what was approved.
+/// The caller owns the transaction and tenant context.
+async fn live_drawn(
+    conn: &mut sqlx::PgConnection,
+    env_id: Uuid,
+    line_id: Uuid,
+) -> Result<Decimal, (StatusCode, String)> {
+    let drawn: Decimal = sqlx::query_scalar(
+        r#"SELECT COALESCE(SUM(d.drawn_amount), 0)
+             FROM credit_decisions d
+            WHERE d.line_id = $1 AND d.env_id = $2 AND d.draw_posting_id IS NOT NULL"#,
+    )
+    .bind(line_id)
+    .bind(env_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(err_db)?;
+    let repaid: Decimal = sqlx::query_scalar(
+        r#"SELECT COALESCE(SUM(a.amount), 0)
+             FROM credit_repayment_allocations a
+             JOIN credit_repayments r ON r.id = a.repayment_id
+            WHERE r.line_id = $1 AND r.env_id = $2"#,
+    )
+    .bind(line_id)
+    .bind(env_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(err_db)?;
+    // A draw can never be repaid past what was drawn, so the figure is never
+    // negative; the allocation rules guarantee it and the floor is the guard.
+    Ok((drawn - repaid).max(Decimal::ZERO))
+}
+
+/// Refresh the arranged facility a line publishes on its repayment account:
+/// the day's limit less what is live drawn (`limit - drawn`).
+///
+/// The facility is the credit the ledger lets a hold reserve beyond the
+/// account's own balance. It follows every event that moves `drawn` - a
+/// certificate issued, a draw posted, a repayment recorded - so the ledger's
+/// figure tracks the certificate's headroom without a caller doing the
+/// arithmetic. A line with no certificate, no repayment account or an
+/// unreachable ledger is logged and skipped: the ledger's check would refuse
+/// a hold beyond the last published facility, never approve beyond it.
+pub(crate) async fn refresh_facility(state: &AppState, env_id: Uuid, line_id: Uuid) {
+    let mut conn = match state.pool.begin().await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(line_id = %line_id, error = %e, "facility refresh: no connection");
+            return;
+        }
+    };
+    set_tenant_context(&mut conn, env_id).await;
+    let account: Option<Uuid> = sqlx::query_scalar(
+        "SELECT repayment_account_id FROM credit_lines WHERE id = $1 AND env_id = $2",
+    )
+    .bind(line_id)
+    .bind(env_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .ok()
+    .flatten();
+    let Some(account) = account else {
+        return;
+    };
+    let row = sqlx::query(
+        r#"SELECT credit_limit, as_of
+             FROM borrowing_base_certificates
+            WHERE line_id = $1 AND env_id = $2
+            ORDER BY as_of DESC LIMIT 1"#,
+    )
+    .bind(line_id)
+    .bind(env_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .ok()
+    .flatten();
+    let Some(row) = row else {
+        return;
+    };
+    let credit_limit: Decimal = row.get("credit_limit");
+    let (denomination, drawn) = {
+        let denom: String = sqlx::query_scalar(
+            "SELECT denomination FROM credit_lines WHERE id = $1 AND env_id = $2",
+        )
+        .bind(line_id)
+        .bind(env_id)
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap_or_default();
+        let drawn = live_drawn(&mut conn, env_id, line_id)
+            .await
+            .unwrap_or(credit_limit);
+        (denom, drawn)
+    };
+    let _ = conn.commit().await;
+    let facility = (credit_limit - drawn).max(Decimal::ZERO);
+    if let Err((_, reason)) =
+        publish_facility(state, env_id, account, &denomination, facility).await
+    {
+        tracing::warn!(line_id = %line_id, error = %reason, "facility refresh failed");
+    }
+}
+
 /// Read the live held amount on an account from the ledger.
 ///
 /// The certificate's `held` is the ledger's figure, not yesterday's: a
@@ -1469,6 +1693,12 @@ pub(crate) async fn issue_certificate(
         return Err((StatusCode::NOT_FOUND, format!("line {id} not found")));
     };
 
+    // The bank's day and instant: the ledger owns the calendar. The
+    // certificate is issued for the bank's day (immutable per line per bank
+    // day) and the staleness window is measured on the bank's instant, so
+    // advancing the bank's day moves the certificate with it.
+    let clock = live_bank_clock(state, env_id).await?;
+
     // The active policy. An env with no active policy cannot recompute -
     // an invented ladder is the plausible-but-wrong failure mode.
     let policy_row = sqlx::query(
@@ -1516,6 +1746,11 @@ pub(crate) async fn issue_certificate(
     .fetch_all(&mut *conn)
     .await
     .map_err(err_db)?;
+    // Freshness is the reading's real age against the policy's window: an
+    // observation is evidence for a day of wall time. The BANK's day governs
+    // which certificate day is issued (one per line per business day), not
+    // how old a price is - advancing the bank's day re-prices the limit with
+    // the readings the bank holds, it does not make them stale.
     let stale_cutoff = chrono::Utc::now() - chrono::Duration::hours(policy.stale_after_hours);
     let readings: Vec<CollateralReading> = reading_rows
         .iter()
@@ -1557,36 +1792,13 @@ pub(crate) async fn issue_certificate(
         Some(account) => live_held(state, env_id, account, &denomination).await?,
         None => Decimal::ZERO,
     };
-    let drawn: Decimal = sqlx::query_scalar(
-        r#"SELECT COALESCE(SUM(d.drawn_amount), 0)
-             FROM credit_decisions d
-            WHERE d.line_id = $1 AND d.env_id = $2 AND d.draw_posting_id IS NOT NULL"#,
-    )
-    .bind(id)
-    .bind(env_id)
-    .fetch_one(&mut *conn)
-    .await
-    .map_err(err_db)?;
-    let repaid: Decimal = sqlx::query_scalar(
-        r#"SELECT COALESCE(SUM(a.amount), 0)
-             FROM credit_repayment_allocations a
-             JOIN credit_repayments r ON r.id = a.repayment_id
-            WHERE r.line_id = $1 AND r.env_id = $2"#,
-    )
-    .bind(id)
-    .bind(env_id)
-    .fetch_one(&mut *conn)
-    .await
-    .map_err(err_db)?;
-    // A draw can never be repaid past what was drawn, so the figure is never
-    // negative; the allocation rules guarantee it and the floor is the guard.
-    let drawn = (drawn - repaid).max(Decimal::ZERO);
+    let drawn = live_drawn(conn, env_id, id).await?;
 
     let computed: ComputedCertificate =
         borrowing_base::compute_certificate(&policy, &readings, drawn, held)
             .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
 
-    let today = chrono::Utc::now().date_naive();
+    let today = clock.today;
     let row = sqlx::query(
         r#"INSERT INTO borrowing_base_certificates
              (env_id, line_id, as_of, credit_limit, drawn, held, available, rows, policy_id)
@@ -1621,7 +1833,19 @@ pub(crate) async fn issue_certificate(
             .fetch_one(&mut *conn)
             .await
             .map_err(err_db)?;
-            return Ok(row_to_certificate(&existing));
+            // The day's certificate already exists; the facility still
+            // follows the line's headroom (a draw or repayment may have
+            // moved `drawn` since it was issued).
+            let certificate = row_to_certificate(&existing);
+            let facility = (certificate.credit_limit - certificate.drawn).max(Decimal::ZERO);
+            if let Some(account) = repayment_account {
+                if let Err((_, reason)) =
+                    publish_facility(state, env_id, account, &denomination, facility).await
+                {
+                    tracing::warn!(line_id = %id, error = %reason, "facility publication failed; the certificate stands");
+                }
+            }
+            return Ok(certificate);
         }
         Err(e) => return Err(err_db(e)),
     };
@@ -1646,6 +1870,23 @@ pub(crate) async fn issue_certificate(
             format!("outbox insert failed: {e}"),
         )
     })?;
+    // Publish the line's headroom as the arranged facility on its repayment
+    // account: the account may hold against the facility beyond its own
+    // balance. The figure is the day's credit limit less what is drawn -
+    // credit, independent of holds (the ledger subtracts its own active
+    // holds from `balance + facility`). A line with no repayment account
+    // publishes nothing. The publication is bounded; a refusal is logged
+    // and the certificate still stands, because the certificate is the
+    // day's truth and the facility is a projection of it.
+    if let Some(account) = repayment_account {
+        let facility = (computed.credit_limit - computed.drawn).max(Decimal::ZERO);
+        if let Err((_, reason)) =
+            publish_facility(state, env_id, account, &denomination, facility).await
+        {
+            tracing::warn!(line_id = %id, error = %reason, "facility publication failed; the certificate stands");
+        }
+    }
+
     Ok(row_to_certificate(&row))
 }
 
@@ -1774,7 +2015,10 @@ pub async fn decide(
         }));
     }
 
-    // The line (frozen state) and today's certificate.
+    // The line (frozen state) and today's certificate. The decision is priced
+    // on the day's letter; the reservation that consumes the limit is the
+    // ledger hold the switch places against the line's facility, so a second
+    // authorization sees the first's reservation there.
     let line =
         sqlx::query("SELECT id, status FROM credit_lines WHERE id = $1 AND env_id = $2 FOR UPDATE")
             .bind(req.line_id)
@@ -2253,6 +2497,10 @@ pub async fn capture_decision(
         })?;
         tx.commit().await.map_err(err_db)?;
     }
+
+    // The draw moved `drawn`: refresh the line's facility so the ledger's
+    // hold availability tracks the certificate's remaining headroom.
+    refresh_facility(&state, env_id, row.get::<Uuid, _>("line_id")).await;
 
     Ok(Json(CaptureDecisionResponse {
         decision_id: id,
@@ -2742,7 +2990,7 @@ pub async fn run_nightly_certificate_sweep(
     .map_err(err_db)?;
     conn.commit().await.map_err(err_db)?;
 
-    let today = chrono::Utc::now().date_naive();
+    let today = live_bank_clock(state, env_id).await?.today;
     let mut results = Vec::with_capacity(lines.len());
     for line_id in lines {
         // Is today's certificate already there? A re-fired schedule finds it
@@ -3047,7 +3295,17 @@ async fn sweep_one_line(
     repayment_account: Uuid,
     denomination: &str,
 ) -> SweepRunResult {
-    let today: chrono::NaiveDate = chrono::Utc::now().date_naive();
+    let today: chrono::NaiveDate = match live_bank_clock(state, env_id).await {
+        Ok(clock) => clock.today,
+        Err((_, reason)) => {
+            return SweepRunResult {
+                line_id,
+                amount: Decimal::ZERO,
+                status: RUN_FAILED.to_string(),
+                detail: format!("the bank's day could not be read: {reason}"),
+            };
+        }
+    };
     // 1. Claim the day BEFORE any money moves. The (line, day) key admits one
     //    run; a re-fired cron reads the existing row and takes nothing.
     let claimed = match claim_sweep_day(&state.pool, env_id, line_id, today).await {
@@ -3336,16 +3594,21 @@ async fn sweep_one_line(
     }
     .await;
     match recorded {
-        Ok(()) => SweepRunResult {
-            line_id,
-            amount: moved_total,
-            status: RUN_COMPLETED.to_string(),
-            detail: format!(
-                "repaid from {} place(s), lowest yield first, bounded by {:?}",
-                legs.len(),
-                take.bounded_by
-            ),
-        },
+        Ok(()) => {
+            // The repayment reduced `drawn`: refresh the facility so the
+            // ledger's hold availability tracks the restored headroom.
+            refresh_facility(state, env_id, line_id).await;
+            SweepRunResult {
+                line_id,
+                amount: moved_total,
+                status: RUN_COMPLETED.to_string(),
+                detail: format!(
+                    "repaid from {} place(s), lowest yield first, bounded by {:?}",
+                    legs.len(),
+                    take.bounded_by
+                ),
+            }
+        }
         Err((status, reason)) => {
             // The money moved and the record did not. That is the one state
             // the run must never hide, so the run is closed FAILED at zero -
