@@ -1136,7 +1136,7 @@ pub(crate) struct SweepPlace {
 }
 
 /// Read the customer's repayment places from the ledger, ranked lowest yield
-/// first (BRD-18).
+/// first.
 ///
 /// The ledger owns the rate rules: a place whose rate is unknown or stale, a
 /// locked deposit and an empty account are left out there, and the order is
@@ -3369,7 +3369,7 @@ async fn sweep_one_line(
     }
     let owed: Decimal = outstanding.iter().map(|(_, o)| *o).sum();
 
-    // 3. The repayment places, ranked by the ledger (BRD-18): a repayment is
+    // 3. The repayment places, ranked by the ledger a repayment is
     //    taken from where the money earns the LEAST, so the best-yielding
     //    money stays invested. The ledger owns the rate rules and the order;
     //    the line's repayment account is one of the places (include_target)
@@ -4314,7 +4314,7 @@ pub async fn record_band_change(
     }
     tx.commit().await.map_err(err_db)?;
 
-    // BRD-13: tell the customer, in plain words, what the band means, why it
+    // tell the customer, in plain words, what the band means, why it
     // changed and how long they have. Bounded and never fatal - the transition
     // is recorded and stands.
     if recorded {
@@ -4332,7 +4332,7 @@ pub async fn record_band_change(
     }))
 }
 
-/// Send the customer the notice of a band change (BRD-13).
+/// Send the customer the notice of a band change.
 ///
 /// The recipient is the line's customer: the line carries the ledger customer
 /// id, and the ledger's public customer read resolves that to the auth user
@@ -4436,7 +4436,7 @@ async fn send_band_notice(
     }
 }
 
-// ── Collateral readings from positions and prices (BRD-9) ──────────────────
+// ── Collateral readings from positions and prices ──────────────────
 
 /// A position snapshot and a price snapshot for the same instrument.
 ///
@@ -4573,7 +4573,7 @@ pub fn compose_position_reading(
 }
 
 /// `POST /v1/internal/collateral/position-readings` - land readings from a
-/// position and a price (BRD-9).
+/// position and a price.
 ///
 /// The collateral feed's own surface: it presents a service token naming the
 /// environment and reports one position/price pair. The service composes the

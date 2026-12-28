@@ -2684,7 +2684,7 @@ pub async fn write_off_loan(
     }))
 }
 
-// ── Collateral and guarantors (LND-8) ─────────────────────────────────────
+// ── Collateral and guarantors ─────────────────────────────────────
 
 /// A registered security item.
 #[derive(Debug, Serialize, ToSchema)]
@@ -3286,7 +3286,7 @@ pub async fn get_coverage(
     }))
 }
 
-// ── Floating-rate repricing (LND-9) ───────────────────────────────────────
+// ── Floating-rate repricing ───────────────────────────────────────
 
 /// A recorded rate change.
 #[derive(Debug, Serialize, ToSchema)]

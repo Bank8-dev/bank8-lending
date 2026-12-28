@@ -591,7 +591,7 @@ fn the_charge_state_machine_is_forward_only() {
     }
 }
 
-// ── Position readings from positions and prices (BRD-9) ────────────────────
+// ── Position readings from positions and prices ────────────────────
 
 #[test]
 fn a_position_reading_values_units_times_price_and_carries_the_older_time() {

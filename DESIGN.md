@@ -105,7 +105,7 @@ the only correct one and must not be inverted:
 | Write-off | `WITHDRAWAL`: loan account → *Principal Write-off* / *Interest Write-off* | Debt down, loss recognised |
 
 Accrual and application require **address-scoped instructions**
-(`CAP-2`); until that lands, accrual is recorded in
+(``); until that lands, accrual is recorded in
 `loan_accruals` and applied at cycle end as a single interest repayment.
 
 ```mermaid
@@ -257,7 +257,7 @@ not assumed to be zero - a property reading with no encumbrance supplied
 counts as unencumbered, which is the same posture as a value with no
 confidence band (the reading is what the feed said).
 
-**Collateral readings from positions and prices (BRD-9).** A
+**Collateral readings from positions and prices.** A
 securities-backed line reads its collateral from a POSITION and a PRICE,
 never from a number a person typed. The feed reports the units held and
 what one unit is worth; `POST /v1/internal/collateral/position-readings`

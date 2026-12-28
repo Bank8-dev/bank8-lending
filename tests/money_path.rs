@@ -3,7 +3,7 @@
 // SPDX-FileCopyrightText: Copyright Contributors to the Bank8:Lending
 // SPDX-License-Identifier: Apache-2.0
 
-//! TST-9: the cross-service money path, asserted against a live ledger schema.
+//! the cross-service money path, asserted against a live ledger schema.
 //!
 //! `bank8-lending/DESIGN.md` §2.1 states the *normative* posting mapping -
 //! which instruction type and which two accounts a disbursement, a principal

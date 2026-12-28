@@ -3,7 +3,7 @@
 // SPDX-FileCopyrightText: Copyright Contributors to the Bank8:Lending
 // SPDX-License-Identifier: Apache-2.0
 
-//! Collateral readings from positions and prices (BRD-9).
+//! Collateral readings from positions and prices.
 //!
 //! A securities-backed line reads its collateral from a POSITION and a
 //! MARKET PRICE, never from a number a person typed. Two facts arrive from

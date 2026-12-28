@@ -3,7 +3,7 @@
 // SPDX-FileCopyrightText: Copyright Contributors to the Bank8:Lending
 // SPDX-License-Identifier: Apache-2.0
 
-//! The cron proxy-back credential (TST-8, DESIGN.md "The certificate is
+//! The cron proxy-back credential (DESIGN.md "The certificate is
 //! issued on a schedule").
 //!
 //! Sentin8:Cron fires the internal schedule route - the nightly payback
@@ -89,7 +89,7 @@ fn the_workload_registry_is_boot_loaded_on_the_service_state() {
 
 #[test]
 fn every_lending_handler_route_accepts_the_workload_certificate() {
-    // TST-8: every route a service caller reaches uses the dual `verify`,
+    // every route a service caller reaches uses the dual `verify`,
     // never a bearer-only check. The authorization switch presents a workload
     // certificate and no bearer token on every decision and hold call.
     let mut offenders = Vec::new();
@@ -116,7 +116,7 @@ fn every_lending_handler_route_accepts_the_workload_certificate() {
 
 #[test]
 fn a_band_change_is_recorded_once_and_announced_to_the_customer() {
-    // BRD-13: a band change is history on the line and is announced, once, in
+    // a band change is history on the line and is announced, once, in
     // plain words, through the messages page the customer already reads.
     let text = src("src/handlers/borrowing_base.rs");
     let start = text

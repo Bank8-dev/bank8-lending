@@ -51,7 +51,7 @@ const M2M_GRANTS: &[M2mGrant] = &[
             // hold reserve beyond the account's own balance (DESIGN.md
             // "The arranged facility").
             "bank8:ledger:facility:write",
-            // BRD-13: the customer notice of each band change lands in the
+            // the customer notice of each band change lands in the
             // customer's existing messages page (Sentin8:Post). The notice is
             // not a money path: a refused notice never fails a recorded band
             // change - it is skipped.
@@ -216,7 +216,7 @@ const ADMIN_SCOPES: &[AdminScope] = &[
         role: "bank8:lending:admin",
         scope: "bank8:lending:credit:policies:write",
     },
-    // BRD-13: band changes on a credit line, announced to the customer.
+    // band changes on a credit line, announced to the customer.
     AdminScope::Typed {
         role: "bank8:lending:admin",
         scope: "bank8:lending:credit:adjustments:write",

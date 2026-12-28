@@ -1607,7 +1607,7 @@
         "tags": [
           "collateral"
         ],
-        "summary": "`POST /v1/internal/collateral/position-readings` - land readings from a\nposition and a price (BRD-9).",
+        "summary": "`POST /v1/internal/collateral/position-readings` - land readings from a\nposition and a price.",
         "description": "The collateral feed's own surface: it presents a service token naming the\nenvironment and reports one position/price pair. The service composes the\nreading's value (units * price), keeps the OLDER observation time so a\nstale half makes the valuation stale, and lands one immutable reading per\nmatching securities link on the environment's lines. The certificate's\nstaleness rule then refuses a stale reading exactly as it refuses any\nother - the reading contributes zero, never the last value.\n\nThe symbol matches a link whose `source_ref` is the symbol itself or a\nscope that ends with it (`portfolio:alice:AAPL`); a bare scope\n(`portfolio:alice`) is skipped and reported, because one price cannot\nvalue a whole portfolio.",
         "operationId": "land_position_reading",
         "requestBody": {

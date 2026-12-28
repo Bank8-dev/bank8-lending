@@ -40,7 +40,7 @@ pub struct LendingConfig {
     pub sentin8_bus_url: String,
     /// Flow base URL - origination/disbursement/restructure workflows.
     pub sentin8_flow_url: String,
-    /// Sentin8:Post base URL - the band-change customer notice (BRD-13) lands
+    /// Sentin8:Post base URL - the band-change customer notice lands
     /// in the same inbox the app reads. Derived from the deployment domain.
     pub sentin8_post_url: String,
     /// Bus stream families the cycle worker consumes.

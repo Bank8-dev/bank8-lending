@@ -3,7 +3,7 @@
 // SPDX-FileCopyrightText: Copyright Contributors to the Bank8:Lending
 // SPDX-License-Identifier: Apache-2.0
 
-//! BRD-18: money moves by yield - a repayment is taken from where it earns
+//! money moves by yield - a repayment is taken from where it earns
 //! the LEAST, so the best-yielding money stays invested.
 //!
 //! The rate rules and the order live in the ledger (`funding_places`,

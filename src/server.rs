@@ -227,7 +227,7 @@ pub fn routes(router: axum::Router<AppState>, state: AppState) -> axum::Router<A
             "/v1/credit-lines/{id}/charge",
             post(handlers::borrowing_base::register_property_charge),
         )
-        // Collateral readings from positions and prices (BRD-9): the feed's
+        // Collateral readings from positions and prices the feed's
         // own surface. The reading's value is units * price; the older of the
         // two observation times is carried so a stale half makes it stale.
         .route(
@@ -235,7 +235,7 @@ pub fn routes(router: axum::Router<AppState>, state: AppState) -> axum::Router<A
             post(handlers::borrowing_base::land_position_reading),
         )
         // A band change on a line: recorded as history and announced to the
-        // customer (BRD-13, DESIGN.md "Band changes and the notice").
+        // customer (DESIGN.md "Band changes and the notice").
         .route(
             "/v1/credit-lines/{id}/adjustments",
             post(handlers::borrowing_base::record_band_change),

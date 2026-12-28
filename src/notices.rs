@@ -3,7 +3,7 @@
 // SPDX-FileCopyrightText: Copyright Contributors to the Bank8:Lending
 // SPDX-License-Identifier: Apache-2.0
 
-//! Customer notices (BRD-13, DESIGN.md "Band changes and the notice").
+//! Customer notices (DESIGN.md "Band changes and the notice").
 //!
 //! The customer is told, in plain words, about each band change on a credit
 //! line, through the messages page they already have: a Sentin8:Post message
@@ -30,7 +30,7 @@ use uuid::Uuid;
 /// How long a notice may take before it is left for a later pass.
 const NOTICE_BUDGET: Duration = Duration::from_millis(500);
 
-/// The plain-words notice for a band change on a credit line (BRD-13: each
+/// The plain-words notice for a band change on a credit line (each
 /// band change is announced with its reason and its cure period).
 ///
 /// `band` is the lending band name (`warning`, `restriction`, `margin_call`,
