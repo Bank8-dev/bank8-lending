@@ -571,7 +571,9 @@ applied per repayment; the split is persisted in `payment_allocations`
 so a repayment is always explainable after the fact.
 
 **Admin/SDUI pages:** `overview`, `products`, `templates`,
-`applications`, `loans`, `collections`, `collateral`, `config`.
+`applications`, `loans`, `collections`, `collateral`, `config`, plus the policy
+pages shared by every service (`policy-sets`, `policy-decisions`, and the
+`bank8::sdui` `relations` / `attributes` views).
 
 ## 5. Cross-Cutting Concerns
 
@@ -580,9 +582,12 @@ so a repayment is always explainable after the fact.
   the platform-workload certificate resolved from the TLS-injected
   `X-Sentin8-Client-Cert-*` headers (`auth::verify`), because the
   authorization switch presents a workload certificate and no token on
-  the decision, hold and capture routes. A service caller
-  (`token_tp = m2m`) is not bound to one customer: `caller_customer`
-  answers `None` for it and `owned_line` admits any line in the tenant.
+  the decision, hold and capture routes. A caller that is NOT a holder is
+  not bound to one customer: `caller_customer` answers `None` for an M2M
+  service token, for any operator token (`!is_holder()`, e.g. the
+  env-admin console session) and for an env admin (`is_env_admin()`), and
+  `owned_line` then admits any line in the tenant. Only a customer user
+  token is narrowed to its own lines.
 - **Tenant + RLS**: `set_tenant_context` on the same connection as the
   query; explicit `WHERE env_id = $N`; every table `ENABLE` + `FORCE ROW
   LEVEL SECURITY`. Loan-level rows additionally carry holder scoping so a
