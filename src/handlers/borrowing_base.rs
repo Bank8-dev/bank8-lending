@@ -447,7 +447,15 @@ pub async fn draws_for_caller(
 /// security cannot supply this: it scopes rows to an environment and does
 /// not know a customer, so every list query carries this filter.
 pub fn caller_customer(a: &crate::auth::AuthContext) -> Result<Option<Uuid>, (StatusCode, String)> {
-    if a.claims.token_tp == "m2m" {
+    // A caller NOT bound to one customer: a service token (the authorization
+    // switch, the collateral feeds, the nightly sweep - DESIGN invariant 16),
+    // a token carrying `holder:view-all` (staff tooling), or an env admin (the
+    // operator who manages the env). `is_holder()` is purely
+    // `!holder:view-all`, so without the admin arm the Bank8:Admin operator -
+    // a staff USER token that never requests `holder:view-all` - would be
+    // classified as a customer and refused on every line it manages. The
+    // payments service applies the same rule (`cardholders_env_wide`).
+    if a.claims.token_tp == "m2m" || !a.is_holder() || a.claims.is_env_admin() {
         return Ok(None);
     }
     a.claims.acting_user_uuid().map(Some).ok_or_else(|| {
